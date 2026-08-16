@@ -17,11 +17,21 @@ def isWindows():
 		return True
 	return False
 
+import sys
 def get_mpv_cmd():
 	settings = loadSettings()
 	if settings.get("mpv_path") and os.path.exists(settings["mpv_path"]):
 		return settings["mpv_path"]
 	
+	exe_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.getcwd()
+	local_mpv = os.path.join(exe_dir, "mpv.exe")
+	if os.path.exists(local_mpv):
+		return local_mpv
+
+	cwd_mpv = os.path.join(os.getcwd(), "mpv.exe")
+	if os.path.exists(cwd_mpv):
+		return cwd_mpv
+
 	if which := (shutil.which("mpv") or shutil.which("mpv.exe")):
 		return which
 
@@ -69,11 +79,18 @@ def add_corners(im, rad):
 	return im
 
 def make_rounded(pic, eps=None):
-	im = Image.open(BytesIO(pic))
-	if eps:
-		im = write_eps_cover(im, eps)
-	im = add_corners(im, 15)
-	return pil2pixmap(im)
+	if not pic:
+		im = Image.new("RGBA", (140, 200), (45, 45, 45, 255))
+		return pil2pixmap(add_corners(im, 15))
+	try:
+		im = Image.open(BytesIO(pic))
+		if eps:
+			im = write_eps_cover(im, eps)
+		im = add_corners(im, 15)
+		return pil2pixmap(im)
+	except Exception as e:
+		im = Image.new("RGBA", (140, 200), (45, 45, 45, 255))
+		return pil2pixmap(add_corners(im, 15))
 
 def make_rounded_res(pic, is_bytes=False):
 	if not is_bytes:

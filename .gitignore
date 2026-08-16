@@ -1,39 +1,63 @@
-# Byte-compiled / optimized / DLL files
-__pycache__/
-*.py[cod]
-*$py.class
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
 
-# C extensions
-*.so
+# Testing & Coverage
+coverage/
 
-# Distribution / packaging / PyInstaller
-build/
+# Production / Build
 dist/
-*.spec
+build/
 *.egg-info/
 .eggs/
 
-# Environments & virtualenvs
+# Vercel
+.vercel/
+
+# Environment Variables & Local Configs
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+config.ini
+data.json
+
+# Python & PyInstaller Bytecode/Artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.spec
 .venv/
 venv/
 ENV/
 env/
 
-# Project local runtime configs & local storage data
-config.ini
-data.json
-ZS-DL downloads/
-
-# IDE & Editor settings
+# IDE & Editor Settings
 .idea/
 .vscode/
 *.swp
 *.swo
 
-# Temporary / Scratch files
+# Temporary & Log Files
 scratch/
 *.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
 
-# OS generated files
+# OS Generated Files
 .DS_Store
 Thumbs.db
+desktop.ini
+
+# App-specific Downloads
+ZS-DL downloads/
+
+# IDE Skills / Agent Configs
+.agent/
+.agents/

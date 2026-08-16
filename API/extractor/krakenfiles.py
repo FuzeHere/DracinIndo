@@ -12,6 +12,8 @@ def getId(url):
 def getStream(url):
 	if not url:
 		return ""
+	if "narto-drama" in url or url.endswith(".m3u8") or url.endswith(".mp4"):
+		return url
 	try:
 		r = requests.get(url, headers=headers, allow_redirects=True, timeout=10)
 		final_url = r.url
