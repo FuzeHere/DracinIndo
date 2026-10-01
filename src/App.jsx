@@ -12,7 +12,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('home');
 
   const [providers, setProviders] = useState([]);
-  const [selectedProvider, setSelectedProvider] = useState('dramabox');
+  const [selectedProvider, setSelectedProvider] = useState('nartodrama');
 
   const [dramas, setDramas] = useState([]);
   const [genres, setGenres] = useState([]);
@@ -111,17 +111,29 @@ export default function App() {
 
     if (searchQuery) {
       endpoint = `/api/search?q=${encodeURIComponent(searchQuery)}&provider=${selectedProvider}`;
+    } else if (selectedGenre && selectedProvider === 'nartodrama' && selectedGenre.url) {
+      endpoint = `/api/ongoing?provider=nartodrama&genreUrl=${encodeURIComponent(selectedGenre.url)}&page=${page}`;
     }
 
     axios.get(endpoint)
       .then(res => {
         if (res.data.status) {
-          setDramas(res.data.data);
+          if ((!res.data.data || res.data.data.length === 0) && selectedProvider !== 'nartodrama' && !searchQuery) {
+            console.warn(`Provider ${selectedProvider} returned empty, auto-switching to NartoDrama`);
+            setSelectedProvider('nartodrama');
+          } else {
+            setDramas(res.data.data || []);
+          }
         }
       })
-      .catch(err => console.error('Dramas fetch error:', err))
+      .catch(err => {
+        console.error('Dramas fetch error:', err);
+        if (selectedProvider !== 'nartodrama') {
+          setSelectedProvider('nartodrama');
+        }
+      })
       .finally(() => setLoading(false));
-  }, [selectedProvider, page, searchQuery, activeTab]);
+  }, [selectedProvider, page, searchQuery, activeTab, selectedGenre]);
 
   // Toggle Bookmark helper
   const handleToggleBookmark = (drama) => {
@@ -152,6 +164,8 @@ export default function App() {
 
   const handleSearch = (query) => {
     setSearchQuery(query);
+    setPage(1);
+    setSelectedGenre(null);
     setActiveTab('home');
   };
 

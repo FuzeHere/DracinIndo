@@ -356,6 +356,8 @@ export default function VideoPlayerModal({ drama, onClose, isBookmarked, onToggl
             <div className="relative w-full aspect-video bg-black flex items-center justify-center overflow-hidden">
               <video
                 ref={videoRef}
+                onPlay={() => setIsPlaying(true)}
+                onPause={() => setIsPlaying(false)}
                 onTimeUpdate={handleTimeUpdate}
                 onEnded={handleVideoEnded}
                 className="w-full h-full object-contain"

@@ -7,6 +7,7 @@ import { URL } from 'url';
 const app = express();
 const PORT = process.env.PORT || 3001;
 const NARTO_HOST = 'https://narto-drama.com';
+const NARTO_API_KEY = process.env.NARTO_API_KEY || 'dracinindo-narto-access';
 const NUNO_API_BASE = 'https://redmi.nunodrama.my.id';
 
 app.use(cors());
@@ -14,7 +15,8 @@ app.use(express.json());
 
 // Auto-Shutdown Controller (Only active for local desktop use, disabled on Vercel/Production)
 let lastHeartbeat = Date.now();
-const INACTIVITY_TIMEOUT_MS = 60 * 1000; // 60 seconds (1 minute)
+// Set generous timeout (30 minutes) to prevent premature shutdown during browsing/development
+const INACTIVITY_TIMEOUT_MS = 30 * 60 * 1000;
 
 // Middleware: update activity timestamp on ANY API call
 app.use('/api', (req, res, next) => {
@@ -26,23 +28,54 @@ app.post('/api/heartbeat', (req, res) => {
   res.json({ status: true, time: lastHeartbeat });
 });
 
-if (!process.env.VERCEL && process.env.NODE_ENV !== 'production') {
-  // Monitor inactivity every 5 seconds locally
+if (!process.env.VERCEL && process.env.NODE_ENV !== 'production' && process.env.AUTO_SHUTDOWN === 'true') {
+  // Monitor inactivity every 10 seconds locally if AUTO_SHUTDOWN is explicitly enabled
   setInterval(() => {
     const idleTime = Date.now() - lastHeartbeat;
     if (idleTime >= INACTIVITY_TIMEOUT_MS) {
       console.log(`\n[Auto-Shutdown] Tidak ada aktivitas browser selama ${Math.round(idleTime / 1000)} detik. Mematikan server DracinIndo...`);
       process.exit(0);
     }
-  }, 5000);
+  }, 10000);
+}
+
+// Generate dynamic anti-bot bypass cookie & headers for narto-drama.com
+function getNartoHeaders(isJson = false) {
+  const cookieVal = Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+  const headers = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'Cookie': `nd_ck=${cookieVal}; lang=id-ID`,
+    'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Referer': `${NARTO_HOST}/?lang=id-ID`
+  };
+  if (isJson) {
+    headers['Accept'] = 'application/json, text/plain, */*';
+    headers['X-Requested-With'] = 'XMLHttpRequest';
+  } else {
+    headers['Accept'] = 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8';
+  }
+  if (NARTO_API_KEY) {
+    headers['X-API-Key'] = NARTO_API_KEY;
+    headers['Authorization'] = `Bearer ${NARTO_API_KEY}`;
+  }
+  return headers;
 }
 
 const client = axios.create({
-  timeout: 8000,
+  timeout: 10000,
   headers: {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    'Accept': 'application/json, text/html, */*'
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
   }
+});
+
+// Auto-inject dynamic cookies & API key headers for narto-drama requests
+client.interceptors.request.use((config) => {
+  if (config.url && (config.url.includes('narto-drama.com') || config.url.startsWith('/'))) {
+    const isJson = config.url.includes('/search') || (config.headers && config.headers['Accept'] && config.headers['Accept'].includes('application/json'));
+    const nHeaders = getNartoHeaders(isJson);
+    Object.assign(config.headers, nHeaders);
+  }
+  return config;
 });
 
 // Sansekai API Client (Upstream provider for PineDrama, DramaNova, MeloLo, DramaBox Dub Indo, GoodShort)
@@ -71,8 +104,9 @@ function setCached(key, data, ttlMs = 4 * 60 * 1000) {
   apiCache.set(key, { data, expiry: Date.now() + ttlMs });
 }
 
-// Supported Providers Registry
+// Supported Providers Registry - NartoDrama is active & prioritized
 const PROVIDERS = [
+  { id: 'nartodrama', name: 'NartoDrama', tag: 'Aktif & Rekomendasi', popular: true, icon: 'Flame' },
   { id: 'dramabox', name: 'DramaBox', tag: 'Short Drama', popular: true, icon: 'Crown' },
   { id: 'dramabox_dubindo', name: 'DramaBox Dub Indo', tag: 'Sulih Suara', popular: true, icon: 'Crown' },
   { id: 'pinedrama', name: 'PineDrama', tag: 'Trending Drama', popular: true, icon: 'Sparkles' },
@@ -87,8 +121,7 @@ const PROVIDERS = [
   { id: 'nunodrama', name: 'NunoDrama', tag: 'Aggregated', popular: true, icon: 'Sparkles' },
   { id: 'netshort', name: 'NetShort', tag: 'Short Drama', popular: false, icon: 'Flame' },
   { id: 'freereels', name: 'FreeReels', tag: 'Short Drama', popular: false, icon: 'Play' },
-  { id: 'animex', name: 'AnimeX', tag: 'Anime Sub Indo', popular: true, icon: 'Clapperboard' },
-  { id: 'nartodrama', name: 'NartoDrama', tag: 'Legacy Web', popular: false, icon: 'Layers' }
+  { id: 'animex', name: 'AnimeX', tag: 'Anime Sub Indo', popular: true, icon: 'Clapperboard' }
 ];
 
 app.get('/api/providers', (req, res) => {
@@ -169,9 +202,10 @@ function normalizeItem(b, provider) {
 // 1. Unified Ongoing / Foryou Dramas Endpoint
 // ==========================================
 app.get('/api/ongoing', async (req, res) => {
-  const provider = req.query.provider || 'dramabox';
+  const provider = req.query.provider || 'nartodrama';
   const page = parseInt(req.query.page || '1');
-  const cacheKey = `ongoing:${provider}:${page}`;
+  const genreUrl = req.query.genreUrl || '';
+  const cacheKey = `ongoing:${provider}:${page}:${genreUrl}`;
 
   const cached = getCached(cacheKey);
   if (cached) {
@@ -179,6 +213,61 @@ app.get('/api/ongoing', async (req, res) => {
   }
 
   try {
+    if (provider === 'nartodrama') {
+      const targetUrls = genreUrl
+        ? [genreUrl]
+        : (page === 1
+            ? [
+                `${NARTO_HOST}/?lang=id-ID&page=1`,
+                `${NARTO_HOST}/featured?lang=id-ID&page=1`,
+                `${NARTO_HOST}/?lang=id-ID&type=movie-series&page=1`,
+                `${NARTO_HOST}/?lang=id-ID&type=anime&page=1`
+              ]
+            : [`${NARTO_HOST}/?lang=id-ID&page=${page}`]);
+
+      const responses = await Promise.allSettled(
+        targetUrls.map(u => client.get(u))
+      );
+
+      const items = [];
+      const seen = new Set();
+
+      for (const r of responses) {
+        if (r.status !== 'fulfilled') continue;
+        const $ = cheerio.load(r.value.data);
+
+        $('a[href*="/detail/"]').each((_, el) => {
+          const href = $(el).attr('href');
+          if (!href || seen.has(href)) return;
+
+          let fullUrl = href.startsWith('/') ? NARTO_HOST + href : href;
+          if (!fullUrl.includes('/detail/')) return;
+          seen.add(href);
+
+          let title = $(el).text().replace(/\s+/g, ' ').trim();
+          if (title.startsWith('Buka ')) title = title.replace(/^Buka\s+["']?|["']?$/g, '').trim();
+          if (!title || ['halaman detail', 'beranda', 'next', 'peta situs', 'peta situs xml'].includes(title.toLowerCase())) return;
+
+          let img = $(el).find('img').attr('src') || $(el).closest('div').find('img').attr('src') || $(el).parent().find('img').attr('src');
+          if (img && img.startsWith('/')) img = NARTO_HOST + img;
+
+          items.push({
+            id: fullUrl,
+            book_id: fullUrl,
+            url: fullUrl,
+            provider: 'nartodrama',
+            title: title.trim(),
+            cover: cleanImageUrl(img),
+            episode: 'Full Eps',
+            description: 'Drama & Film Sub Indo - Narto Drama'
+          });
+        });
+      }
+
+      const payload = { status: true, provider: 'nartodrama', data: items };
+      setCached(cacheKey, payload, 3 * 60 * 1000);
+      return res.json(payload);
+    }
     if (provider === 'dramabox_dubindo') {
       const r = await sansekaiClient.get(`/dramabox/dubindo?classify=terpopuler&page=${page}&lang=id`);
       const books = Array.isArray(r.data) ? r.data : (r.data.data || r.data.books || []);
@@ -362,9 +451,10 @@ app.get('/api/ongoing', async (req, res) => {
 
     // Default Fallback: NartoDrama Web Scraper
     const targetUrls = [
-      `${NARTO_HOST}/?page=${page}`,
-      `${NARTO_HOST}/featured?page=${page}`,
-      `${NARTO_HOST}/?type=movie-series&page=${page}`,
+      `${NARTO_HOST}/?lang=id-ID&page=${page}`,
+      `${NARTO_HOST}/featured?lang=id-ID&page=${page}`,
+      `${NARTO_HOST}/?lang=id-ID&type=movie-series&page=${page}`,
+      `${NARTO_HOST}/?lang=id-ID&type=anime&page=${page}`
     ];
 
     const responses = await Promise.allSettled(
@@ -386,24 +476,22 @@ app.get('/api/ongoing', async (req, res) => {
         if (!fullUrl.includes('/detail/')) return;
         seen.add(href);
 
-        const card = $(el).closest('.group, .relative, .card, div');
-        let title = card.find('.line-clamp-2, h3, h2, font, p').first().text().trim() || $(el).text().trim();
-        if (!title || title.length > 100) {
-          title = href.split('/detail/')[1]?.replace(/[-/]/g, ' ') || 'Short Drama';
-        }
+        let title = $(el).text().replace(/\s+/g, ' ').trim();
+        if (title.startsWith('Buka ')) title = title.replace(/^Buka\s+["']?|["']?$/g, '').trim();
+        if (!title || ['halaman detail', 'beranda', 'next', 'peta situs', 'peta situs xml'].includes(title.toLowerCase())) return;
 
-        let img = card.find('img').attr('src') || card.find('img').attr('data-src');
-        if (!img) img = $(el).find('img').attr('src');
-
-        const episodeBadge = card.find('span:contains("Eps"), span:contains("Episode")').text().trim() || 'Complete';
+        let img = $(el).find('img').attr('src') || $(el).closest('div').find('img').attr('src') || $(el).parent().find('img').attr('src');
+        if (img && img.startsWith('/')) img = NARTO_HOST + img;
 
         items.push({
           id: fullUrl,
+          book_id: fullUrl,
           url: fullUrl,
           provider: 'nartodrama',
           title: title.trim(),
           cover: cleanImageUrl(img),
-          episode: episodeBadge
+          episode: 'Full Eps',
+          description: 'Drama & Film Sub Indo - Narto Drama'
         });
       });
     }
@@ -420,22 +508,27 @@ app.get('/api/ongoing', async (req, res) => {
 // ==========================================
 app.get('/api/genres', async (req, res) => {
   try {
-    const r = await client.get(`${NARTO_HOST}/`);
+    const cached = getCached('genres:all');
+    if (cached) return res.json(cached);
+
+    const r = await client.get(`${NARTO_HOST}/?lang=id-ID`);
     const $ = cheerio.load(r.data);
     const genres = [];
     const seen = new Set();
 
     $('a[href*="/tag/"], a[href*="/genre/"], a[href*="?type="]').each((_, el) => {
       const href = $(el).attr('href');
-      const text = $(el).text().trim();
-      if (!href || !text || seen.has(href)) return;
-      seen.add(href);
+      let text = $(el).text().replace(/^[#\s]+|[#\s]+$/g, '').trim();
+      if (!href || !text || seen.has(text.toLowerCase()) || text.length > 35) return;
+      seen.add(text.toLowerCase());
 
       let fullUrl = href.startsWith('/') ? NARTO_HOST + href : href;
-      genres.push({ title: text, url: fullUrl });
+      genres.push({ title: text, name: text, url: fullUrl });
     });
 
-    res.json({ status: true, data: genres });
+    const payload = { status: true, data: genres };
+    setCached('genres:all', payload, 10 * 60 * 1000);
+    res.json(payload);
   } catch (err) {
     res.status(500).json({ status: false, error: err.message, data: [] });
   }
@@ -446,7 +539,7 @@ app.get('/api/genres', async (req, res) => {
 // ==========================================
 app.get('/api/search', async (req, res) => {
   const query = req.query.q || req.query.keyword || '';
-  const provider = req.query.provider || 'dramabox';
+  const provider = req.query.provider || 'nartodrama';
 
   if (!query) return res.json({ status: true, data: [] });
 
@@ -455,6 +548,48 @@ app.get('/api/search', async (req, res) => {
   if (cached) return res.json(cached);
 
   try {
+    if (provider === 'nartodrama') {
+      const searchUrl = `${NARTO_HOST}/search?lang=id-ID&q=${encodeURIComponent(query)}`;
+      const r = await client.get(searchUrl, {
+        headers: { 'Accept': 'application/json, text/plain, */*', 'X-Requested-With': 'XMLHttpRequest' }
+      });
+      const raw = r.data;
+      const rawItems = (raw && Array.isArray(raw.items)) ? raw.items : [];
+      let items = [];
+      const seen = new Set();
+
+      for (const it of rawItems) {
+        let rawUrl = it.url || `/detail/watch/${it.id}?lang=id-ID`;
+        let fullUrl = rawUrl.startsWith('/') ? NARTO_HOST + rawUrl : rawUrl;
+        if (seen.has(fullUrl)) continue;
+        seen.add(fullUrl);
+
+        items.push({
+          id: fullUrl,
+          book_id: fullUrl,
+          url: fullUrl,
+          provider: 'nartodrama',
+          title: String(it.title || 'Drama').replace(/^Buka\s+["']?|["']?$/g, '').trim(),
+          cover: cleanImageUrl(it.poster_url || it.cover),
+          episode: (it.tags && it.tags.length > 0) ? it.tags.slice(0, 2).join(' • ') : 'Full Eps',
+          description: String(it.description || '').trim()
+        });
+      }
+
+      // Fallback: if search returned 0 items, check ongoing catalog for name match
+      if (items.length === 0) {
+        const ongoingCache = getCached('ongoing:nartodrama:1:');
+        if (ongoingCache && Array.isArray(ongoingCache.data)) {
+          const qLower = query.toLowerCase();
+          items = ongoingCache.data.filter(d => d.title.toLowerCase().includes(qLower));
+        }
+      }
+
+      const payload = { status: true, provider: 'nartodrama', data: items };
+      const ttl = items.length > 0 ? 3 * 60 * 1000 : 5 * 1000;
+      setCached(cacheKey, payload, ttl);
+      return res.json(payload);
+    }
     if (provider === 'dramabox_dubindo' || provider === 'dramabox') {
       const r = await client.get(`${NUNO_API_BASE}/api/dramabox/search?keyword=${encodeURIComponent(query)}`);
       const books = extractList(r.data);
@@ -575,32 +710,31 @@ app.get('/api/search', async (req, res) => {
       return res.json({ status: true, provider, data: items });
     }
 
-    // Default: NartoDrama Web Scraper
-    const searchUrl = `${NARTO_HOST}/search?q=${encodeURIComponent(query)}`;
+    // Default: NartoDrama Search API
+    const searchUrl = `${NARTO_HOST}/search?lang=id-ID&q=${encodeURIComponent(query)}`;
     const r = await client.get(searchUrl);
-    const $ = cheerio.load(r.data);
-    const items = [];
+    const raw = r.data;
+    const rawItems = (raw && Array.isArray(raw.items)) ? raw.items : [];
+    let items = [];
     const seen = new Set();
 
-    $('a[href*="/detail/"]').each((_, el) => {
-      const href = $(el).attr('href');
-      if (!href || seen.has(href)) return;
-      seen.add(href);
-
-      let fullUrl = href.startsWith('/') ? NARTO_HOST + href : href;
-      const card = $(el).closest('div');
-      let title = card.find('.line-clamp-2, h3, h2, p').first().text().trim() || $(el).text().trim();
-      let img = card.find('img').attr('src') || card.find('img').attr('data-src');
+    for (const it of rawItems) {
+      let rawUrl = it.url || `/detail/watch/${it.id}?lang=id-ID`;
+      let fullUrl = rawUrl.startsWith('/') ? NARTO_HOST + rawUrl : rawUrl;
+      if (seen.has(fullUrl)) continue;
+      seen.add(fullUrl);
 
       items.push({
         id: fullUrl,
+        book_id: fullUrl,
         url: fullUrl,
         provider: 'nartodrama',
-        title: title || 'Drama',
-        cover: cleanImageUrl(img),
-        episode: 'Complete'
+        title: String(it.title || 'Drama').replace(/^Buka\s+["']?|["']?$/g, '').trim(),
+        cover: cleanImageUrl(it.poster_url || it.cover),
+        episode: (it.tags && it.tags.length > 0) ? it.tags.slice(0, 2).join(' • ') : 'Full Eps',
+        description: String(it.description || '').trim()
       });
-    });
+    }
 
     res.json({ status: true, provider: 'nartodrama', data: items });
   } catch (err) {
@@ -1440,6 +1574,50 @@ app.get('/api/stream-url', async (req, res) => {
       }
     }
 
+    // Health probe & Edge refresh-source fallback for expired tokens or empty streams
+    let isHealthy = false;
+    if (streamUrl) {
+      try {
+        const probeRes = await axios.get(streamUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Referer': 'https://narto-drama.com/',
+            'Range': 'bytes=0-10'
+          },
+          timeout: 3000,
+          validateStatus: () => true
+        });
+        if (probeRes.status === 200 || probeRes.status === 206) {
+          isHealthy = true;
+        }
+      } catch (e) { }
+    }
+
+    if (!isHealthy) {
+      try {
+        const u = new URL(watchUrl);
+        const pathname = u.pathname.replace(/\/+$/, '');
+        const edgeRsUrl = `https://edge.narto-drama.com/e/rs${pathname}/refresh-source?force=1&lang=id-ID`;
+        const rsRes = await client.get(edgeRsUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Referer': watchUrl
+          },
+          timeout: 6000
+        });
+        if (rsRes.data && rsRes.data.ok && rsRes.data.play_url) {
+          streamUrl = rsRes.data.play_url;
+          if (rsRes.data.multi_resolutions && rsRes.data.multi_resolutions.length > 0) {
+            rsRes.data.multi_resolutions.forEach(mr => {
+              if (mr.stream_url) resolutions[mr.label || 'HD'] = mr.stream_url;
+            });
+          }
+        }
+      } catch (e) {
+        console.warn('Edge refresh-source fallback error:', e.message);
+      }
+    }
+
     if (!streamUrl) {
       return res.status(404).json({ status: false, error: 'Stream URL not found' });
     }
@@ -1468,15 +1646,10 @@ app.get('/api/proxy-stream', async (req, res) => {
   try {
     const isM3u8 = targetUrl.includes('.m3u8');
 
-    let origin = 'https://narto-drama.com';
-    try {
-      origin = new URL(watchReferer).origin;
-    } catch (e) { }
-
+    // Note: Do NOT forward 'Origin' to CDN/video servers as CDNs like Cloudflare/Melolo reject video GET with 410 Link Expired
     const headers = {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      'Referer': watchReferer,
-      'Origin': origin
+      'Referer': watchReferer
     };
 
     if (req.headers.range) {
@@ -1488,8 +1661,14 @@ app.get('/api/proxy-stream', async (req, res) => {
       url: targetUrl,
       headers: headers,
       responseType: isM3u8 ? 'text' : 'stream',
-      timeout: 15000
+      timeout: 15000,
+      validateStatus: () => true
     });
+
+    if (response.status >= 400) {
+      console.warn(`Upstream video responded with ${response.status} for ${targetUrl}`);
+      return res.status(response.status).send(`Upstream returned ${response.status}`);
+    }
 
     if (isM3u8) {
       let playlistText = response.data;

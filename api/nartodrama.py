@@ -2,11 +2,31 @@ import requests
 from bs4 import BeautifulSoup
 import re
 import json
+import time
+import random
+import os
 
 HOST = "https://narto-drama.com"
-HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
-}
+NARTO_API_KEY = os.environ.get("NARTO_API_KEY", "dracinindo-narto-access")
+
+def get_headers(is_json=False):
+    cookie_val = f"{int(time.time()*1000):x}{random.randint(10000000, 99999999):x}"
+    h = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Cookie': f'nd_ck={cookie_val}; lang=id-ID',
+        'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
+        'Referer': f'{HOST}/?lang=id-ID'
+    }
+    if is_json:
+        h['Accept'] = 'application/json, text/plain, */*'
+        h['X-Requested-With'] = 'XMLHttpRequest'
+    else:
+        h['Accept'] = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+    if NARTO_API_KEY:
+        h['X-API-Key'] = NARTO_API_KEY
+    return h
+
+HEADERS = get_headers()
 
 
 def _extract_dramas_from_soup(soup, seen_urls=None):
@@ -260,52 +280,42 @@ def getDownload(url):
 
 def searchAnime(title):
     """Search drama titles on narto-drama.com."""
-    url = f"{HOST}/?lang=id-ID&q={requests.utils.quote(title)}"
+    url = f"{HOST}/search?lang=id-ID&q={requests.utils.quote(title)}"
     data = []
     seen_urls = set()
 
     try:
-        r = requests.get(url, headers=HEADERS, timeout=10)
-        soup = BeautifulSoup(r.text, 'html.parser')
-
-        links = soup.find_all('a', href=re.compile(r'/detail/watch/'))
-        for a in links:
-            href = a['href']
-            if href.startswith('/'):
-                href = HOST + href
-            if href in seen_urls:
-                continue
-            seen_urls.add(href)
-
-            t_text = a.text.strip()
-            if t_text.startswith("Buka "):
-                t_text = t_text[5:].strip()
-            if not t_text or t_text.lower() in ['halaman detail', 'beranda', 'next']:
-                continue
-
-            img = ""
-            parent = a.parent
-            img_tag = parent.find('img') if parent else None
-            if not img_tag and parent and parent.parent:
-                img_tag = parent.parent.find('img')
-            if img_tag:
-                img = img_tag.get('src', '')
-                if img and not img.startswith('http'):
-                    img = HOST + img
-
-            data.append({
-                "title": t_text,
-                "eps": "Full",
-                "img": img,
-                "url": href
-            })
+        r = requests.get(url, headers=get_headers(is_json=True), timeout=12)
+        try:
+            res_json = r.json()
+            if res_json and isinstance(res_json.get('items'), list):
+                for it in res_json['items']:
+                    full_url = it.get('url') or ''
+                    if full_url.startswith('/'):
+                        full_url = HOST + full_url
+                    if not full_url or full_url in seen_urls:
+                        continue
+                    seen_urls.add(full_url)
+                    t = str(it.get('title', 'Drama')).strip()
+                    if t.startswith('Buka '):
+                        t = t[5:].strip()
+                    tags = it.get('tags') or []
+                    eps = " • ".join(tags[:2]) if tags else "Full"
+                    data.append({
+                        "title": t,
+                        "eps": eps,
+                        "img": it.get('poster_url', ''),
+                        "url": full_url
+                    })
+        except Exception as json_err:
+            pass
     except Exception as e:
         print(f"Error searching drama: {e}")
 
-    # Fallback: if q= query produced 0 results, filter homepage & section lists by title substring
+    # Fallback: if search returned 0 items, filter catalog by title substring
     if not data and title:
         q_lower = title.lower()
-        all_latest = getOngoing(1) + getOngoing(2)
+        all_latest = getOngoing(1)
         for item in all_latest:
             if q_lower in item['title'].lower() and item['url'] not in seen_urls:
                 seen_urls.add(item['url'])
