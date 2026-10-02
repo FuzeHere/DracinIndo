@@ -20,6 +20,7 @@ export default function VideoPlayerModal({ drama, onClose, isBookmarked, onToggl
   const [resolutions, setResolutions] = useState({});
 
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [volume, setVolume] = useState(1);
   const [progress, setProgress] = useState(0);
@@ -120,21 +121,39 @@ export default function VideoPlayerModal({ drama, onClose, isBookmarked, onToggl
       hlsRef.current = null;
     }
 
-    const isMp4 = currentStreamUrl.includes('.mp4') || (!currentStreamUrl.includes('.m3u8') && !currentStreamUrl.includes('/e/m/') && !currentStreamUrl.includes('/e/p/'));
+    setIsBuffering(false);
+
+    const isMp4 = currentStreamUrl.includes('.mp4') || (!currentStreamUrl.includes('.m3u8') && !currentStreamUrl.includes('/e/m/') && !currentStreamUrl.includes('/e/p/') && !currentStreamUrl.includes('playlist'));
 
     if (isMp4) {
-      // Direct MP4 video stream: use native HTML5 video element
+      // Direct MP4 video stream: use native HTML5 video element with auto range support
       video.src = proxyUrl;
+      video.load();
       video.play().then(() => {
         setIsPlaying(true);
       }).catch(e => {
         console.log('Autoplay prevented or video play error:', e);
       });
     } else if (Hls.isSupported()) {
-      // HLS stream (.m3u8)
+      // Advanced VOD HLS stream configuration - solves buffering > 1 minute
       const hls = new Hls({
         enableWorker: true,
-        lowLatencyMode: true,
+        lowLatencyMode: false, // Critical: Disable Low Latency mode for VOD drama playback
+        backBufferLength: 90, // Keep 90s backbuffer to allow seamless rewinding without re-fetching
+        maxBufferLength: 60, // Buffer up to 60s ahead
+        maxMaxBufferLength: 180, // Buffer up to 180s ahead (full short drama episode)
+        maxBufferSize: 60 * 1024 * 1024, // 60MB max buffer size
+        maxBufferHole: 0.5, // Automatically skip over micro PTS gaps/holes
+        highBufferWatchdogPeriod: 2,
+        nudgeOffset: 0.2, // Nudge forward if stalled on timestamp gap
+        nudgeMaxRetry: 5,
+        fragLoadingTimeOut: 25000,
+        fragLoadingMaxRetry: 6,
+        fragLoadingRetryDelay: 1000,
+        manifestLoadingTimeOut: 20000,
+        manifestLoadingMaxRetry: 4,
+        levelLoadingTimeOut: 20000,
+        levelLoadingMaxRetry: 4,
       });
 
       hlsRef.current = hls;
@@ -147,15 +166,20 @@ export default function VideoPlayerModal({ drama, onClose, isBookmarked, onToggl
       });
 
       hls.on(Hls.Events.ERROR, (event, data) => {
+        console.warn('[HLS Event]', data.type, data.details, 'Fatal:', data.fatal);
+
         if (data.fatal) {
           switch (data.type) {
             case Hls.ErrorTypes.NETWORK_ERROR:
+              console.warn('[HLS] Network error encountered, restarting stream load...');
               hls.startLoad();
               break;
             case Hls.ErrorTypes.MEDIA_ERROR:
+              console.warn('[HLS] Media error encountered, recovering media error...');
               hls.recoverMediaError();
               break;
             default:
+              console.warn('[HLS] Fatal error, falling back to native player...');
               hls.destroy();
               hlsRef.current = null;
               video.src = proxyUrl;
@@ -165,6 +189,14 @@ export default function VideoPlayerModal({ drama, onClose, isBookmarked, onToggl
                 setStreamError(true);
               });
               break;
+          }
+        } else {
+          // Handle non-fatal buffer stalls (e.g. at > 1 min mark when segments have PTS offset)
+          if (data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR || data.details === 'bufferStalledError') {
+            console.warn('[HLS] Non-fatal buffer stall detected, nudging playback...');
+            if (video && !video.paused && video.currentTime > 0) {
+              video.currentTime += 0.15;
+            }
           }
         }
       });
@@ -184,6 +216,47 @@ export default function VideoPlayerModal({ drama, onClose, isBookmarked, onToggl
       }
     };
   }, [currentStreamUrl]);
+
+  // Active Stall & Buffer Watchdog to automatically recover playback if it freezes
+  useEffect(() => {
+    let lastTime = 0;
+    let stallCount = 0;
+
+    const interval = setInterval(() => {
+      const video = videoRef.current;
+      if (!video || video.paused || video.ended || !isPlaying) {
+        stallCount = 0;
+        return;
+      }
+
+      // Check if currentTime is frozen despite playing state
+      if (Math.abs(video.currentTime - lastTime) < 0.1 && video.currentTime > 0.5) {
+        stallCount++;
+        // If frozen for 2.5s or more (e.g. at 1 min buffer edge)
+        if (stallCount >= 2) {
+          console.warn(`[Watchdog] Playback freeze detected at ${video.currentTime.toFixed(2)}s, recovering...`);
+          setIsBuffering(true);
+
+          if (hlsRef.current) {
+            // Nudge forward past PTS gap or re-trigger load
+            video.currentTime += 0.2;
+            hlsRef.current.startLoad();
+          } else {
+            // Native video stall recovery
+            const curr = video.currentTime;
+            video.currentTime = curr + 0.05;
+            video.play().catch(() => {});
+          }
+          stallCount = 0;
+        }
+      } else {
+        stallCount = 0;
+        lastTime = video.currentTime;
+      }
+    }, 1500);
+
+    return () => clearInterval(interval);
+  }, [isPlaying]);
 
   // 4. Handle Video Playback Events & Auto-Play Next Episode
   const handleTimeUpdate = () => {
@@ -357,12 +430,29 @@ export default function VideoPlayerModal({ drama, onClose, isBookmarked, onToggl
               <video
                 ref={videoRef}
                 onPlay={() => setIsPlaying(true)}
+                onPlaying={() => {
+                  setIsPlaying(true);
+                  setIsBuffering(false);
+                }}
                 onPause={() => setIsPlaying(false)}
+                onWaiting={() => setIsBuffering(true)}
+                onStalled={() => setIsBuffering(true)}
+                onCanPlay={() => setIsBuffering(false)}
                 onTimeUpdate={handleTimeUpdate}
                 onEnded={handleVideoEnded}
                 className="w-full h-full object-contain"
                 playsInline
               />
+
+              {/* In-Playback Buffering Spinner Overlay */}
+              {isBuffering && !loadingStream && !streamError && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center bg-black/40 backdrop-blur-[2px] gap-2.5 z-10 pointer-events-none transition-all">
+                  <div className="w-10 h-10 border-3 border-rose-500 border-t-transparent rounded-full animate-spin"></div>
+                  <span className="text-[11px] font-medium text-white/90 bg-black/70 px-3.5 py-1 rounded-full border border-white/10 shadow-lg tracking-wide">
+                    Menstabilkan buffering...
+                  </span>
+                </div>
+              )}
 
               {loadingStream && (
                 <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#040407]/90 gap-3 z-20">

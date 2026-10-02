@@ -1637,19 +1637,33 @@ app.get('/api/stream-url', async (req, res) => {
 // ==========================================
 // 6. Enhanced HLS / Video Proxy Endpoint (/api/proxy-stream)
 // ==========================================
-app.get('/api/proxy-stream', async (req, res) => {
+// ==========================================
+// 6. Enhanced HLS / Video Proxy Endpoint (/api/proxy-stream)
+// ==========================================
+app.all('/api/proxy-stream', async (req, res) => {
+  // CORS Preflight & Base Headers
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Range, Accept-Encoding, Accept, Origin, Content-Type, Authorization');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Content-Type');
+
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+
   const targetUrl = req.query.url;
   const watchReferer = req.query.referer || 'https://narto-drama.com/';
 
   if (!targetUrl) return res.status(400).send('Missing url parameter');
 
   try {
-    const isM3u8 = targetUrl.includes('.m3u8');
+    const isM3u8 = targetUrl.includes('.m3u8') || targetUrl.includes('/playlist') || targetUrl.includes('.m3u');
 
     // Note: Do NOT forward 'Origin' to CDN/video servers as CDNs like Cloudflare/Melolo reject video GET with 410 Link Expired
     const headers = {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-      'Referer': watchReferer
+      'Referer': watchReferer,
+      'Accept': '*/*'
     };
 
     if (req.headers.range) {
@@ -1657,11 +1671,11 @@ app.get('/api/proxy-stream', async (req, res) => {
     }
 
     const response = await axios({
-      method: 'GET',
+      method: req.method === 'HEAD' ? 'HEAD' : 'GET',
       url: targetUrl,
       headers: headers,
       responseType: isM3u8 ? 'text' : 'stream',
-      timeout: 15000,
+      timeout: 25000,
       validateStatus: () => true
     });
 
@@ -1675,28 +1689,49 @@ app.get('/api/proxy-stream', async (req, res) => {
       const targetObj = new URL(targetUrl);
       const baseUrl = targetUrl.substring(0, targetUrl.lastIndexOf('/') + 1);
 
+      const resolveUrl = (uri) => {
+        if (!uri) return uri;
+        if (uri.startsWith('http://') || uri.startsWith('https://')) return uri;
+        if (uri.startsWith('/')) return `${targetObj.protocol}//${targetObj.host}${uri}`;
+        return baseUrl + uri;
+      };
+
       const rewrittenPlaylist = playlistText.split('\n').map(line => {
         const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith('#')) return line;
+        if (!trimmed) return line;
 
-        let absoluteSegmentUrl = trimmed;
-        if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
-          absoluteSegmentUrl = trimmed;
-        } else if (trimmed.startsWith('/')) {
-          absoluteSegmentUrl = `${targetObj.protocol}//${targetObj.host}${trimmed}`;
-        } else {
-          absoluteSegmentUrl = baseUrl + trimmed;
+        // Handle tags containing URI attributes (e.g., #EXT-X-KEY:URI="...", #EXT-X-MAP:URI="...", #EXT-X-MEDIA:URI="...")
+        if (trimmed.startsWith('#')) {
+          if (trimmed.includes('URI="')) {
+            return trimmed.replace(/URI="([^"]+)"/g, (match, rawUri) => {
+              const absUri = resolveUrl(rawUri);
+              const proxied = `/api/proxy-stream?url=${encodeURIComponent(absUri)}&referer=${encodeURIComponent(watchReferer)}`;
+              return `URI="${proxied}"`;
+            });
+          }
+          return line;
         }
 
-        return `/api/proxy-stream?url=${encodeURIComponent(absoluteSegmentUrl)}&referer=${encodeURIComponent(watchReferer)}`;
+        // Handle video segments or sub-playlists
+        const absSegment = resolveUrl(trimmed);
+        return `/api/proxy-stream?url=${encodeURIComponent(absSegment)}&referer=${encodeURIComponent(watchReferer)}`;
       }).join('\n');
 
-      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
-      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       return res.send(rewrittenPlaylist);
     } else {
+      // Critical fix for video streaming: Disable socket timeout so long video streams do NOT abort after 15s of client buffering
+      if (response.data && response.data.socket) {
+        response.data.socket.setTimeout(0);
+        if (typeof response.data.socket.setKeepAlive === 'function') {
+          response.data.socket.setKeepAlive(true, 10000);
+        }
+      }
+
       res.status(response.status);
       res.setHeader('Accept-Ranges', 'bytes');
+
       if (response.headers['content-type']) {
         res.setHeader('Content-Type', response.headers['content-type']);
       }
@@ -1706,7 +1741,30 @@ app.get('/api/proxy-stream', async (req, res) => {
       if (response.headers['content-range']) {
         res.setHeader('Content-Range', response.headers['content-range']);
       }
-      res.setHeader('Access-Control-Allow-Origin', '*');
+      // Cache video chunks / segments so playback does not stutter on repeated seeks
+      res.setHeader('Cache-Control', 'public, max-age=86400, immutable');
+
+      if (req.method === 'HEAD') {
+        return res.end();
+      }
+
+      // Cleanup upstream stream if client disconnects or aborts/seeks
+      req.on('close', () => {
+        if (response.data && typeof response.data.destroy === 'function') {
+          response.data.destroy();
+        }
+      });
+
+      // Handle stream errors safely without leaving unclosed sockets
+      response.data.on('error', (streamErr) => {
+        console.warn(`Upstream stream error for ${targetUrl}:`, streamErr.message);
+        if (!res.headersSent) {
+          res.status(502).end();
+        } else {
+          res.end();
+        }
+      });
+
       return response.data.pipe(res);
     }
   } catch (err) {
@@ -1716,8 +1774,17 @@ app.get('/api/proxy-stream', async (req, res) => {
 });
 
 if (!process.env.VERCEL) {
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     console.log(`DracinIndo Server running on http://localhost:${PORT}`);
+  });
+
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE') {
+      console.error(`\n[Server Warning] Port ${PORT} sedang digunakan oleh instance DracinIndo lain.`);
+      console.error(`Pastikan tidak ada instance terminal lain yang sedang berjalan.\n`);
+    } else {
+      console.error('[Server Error]', err.message);
+    }
   });
 }
 

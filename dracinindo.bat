@@ -1,11 +1,11 @@
 @echo off
-title DracinIndo - Streaming Short Drama & Series
+title DracinIndo - Streaming Short Drama ^& Series
 cd /d "%~dp0"
 echo ===================================================
 echo     Launching DracinIndo Web Application...
 echo ===================================================
 echo.
-echo Starting Express Server & Vite Frontend...
+echo Starting Express Server ^& Vite Frontend...
 echo Opening http://localhost:3000 in your browser...
 echo.
 
