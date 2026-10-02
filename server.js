@@ -1267,6 +1267,82 @@ app.get('/api/episodes', async (req, res) => {
   }
 });
 
+// Helper: Check stream URL health (Range probe to ensure 200 or 206)
+async function checkStreamHealth(testUrl, referer = 'https://narto-drama.com/') {
+  if (!testUrl) return false;
+  try {
+    const probe = await axios.get(testUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': referer,
+        'Range': 'bytes=0-10'
+      },
+      timeout: 3000,
+      validateStatus: () => true
+    });
+    return probe.status === 200 || probe.status === 206;
+  } catch (e) {
+    return false;
+  }
+}
+
+// Helper: Fetch fresh stream from Edge with multi-stage retry & generous timeout
+async function fetchFreshStreamFromEdge(watchUrl, force = false) {
+  if (!watchUrl || !watchUrl.includes('/detail/')) return null;
+  try {
+    const u = new URL(watchUrl);
+    let pathname = u.pathname.replace(/\/+$/, '');
+    if (!pathname.startsWith('/detail/watch/') && pathname.startsWith('/detail/')) {
+      pathname = pathname.replace('/detail/', '/detail/watch/');
+    }
+
+    // Step 1: Fast cached refresh from Edge (1.3s response time, 8s timeout)
+    if (!force) {
+      try {
+        const fastRsUrl = `https://edge.narto-drama.com/e/rs${pathname}/refresh-source?lang=id-ID`;
+        const fastRes = await axios.get(fastRsUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+            'Referer': watchUrl,
+            'Accept': 'application/json, text/plain, */*'
+          },
+          timeout: 8000
+        });
+        if (fastRes.data && fastRes.data.ok) {
+          const direct = fastRes.data.direct_play_url;
+          const play = fastRes.data.play_url;
+          if (direct && await checkStreamHealth(direct, watchUrl)) return direct;
+          if (play && await checkStreamHealth(play, watchUrl)) return play;
+          if (direct && direct.includes('cdn.narto-drama.com')) return direct;
+        }
+      } catch (e1) {
+        console.warn('[Edge RS] Fast refresh failed, attempting forced upstream refresh...');
+      }
+    }
+
+    // Step 2: Forced upstream refresh from Edge with generous 15s timeout
+    const forceRsUrl = `https://edge.narto-drama.com/e/rs${pathname}/refresh-source?force=1&lang=id-ID`;
+    const forceRes = await axios.get(forceRsUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Referer': watchUrl,
+        'Accept': 'application/json, text/plain, */*'
+      },
+      timeout: 15000
+    });
+    if (forceRes.data && forceRes.data.ok) {
+      const direct = forceRes.data.direct_play_url;
+      const play = forceRes.data.play_url;
+      if (direct && await checkStreamHealth(direct, watchUrl)) return direct;
+      if (play && await checkStreamHealth(play, watchUrl)) return play;
+      if (direct && direct.includes('cdn.narto-drama.com')) return direct;
+    }
+  } catch (e2) {
+    console.warn('[Edge RS] Forced refresh error:', e2.message);
+  }
+  return null;
+}
+
 // ==========================================
 // 5. Unified Episode Stream Direct URL Endpoint
 // ==========================================
@@ -1527,9 +1603,26 @@ app.get('/api/stream-url', async (req, res) => {
       }
     }
 
+
+
     // Default Fallback: NartoDrama Web Scraper
     if (!watchUrl) return res.status(400).json({ status: false, error: 'Missing url or provider params' });
     watchUrl = ensureEpisodeNumUrl(watchUrl);
+    const isForceRefresh = req.query.refresh === '1';
+
+    // If explicit refresh requested, go straight to fresh Edge refresh
+    if (isForceRefresh) {
+      const freshDirect = await fetchFreshStreamFromEdge(watchUrl, true);
+      if (freshDirect) {
+        return res.json({
+          status: true,
+          data: {
+            streamUrl: freshDirect,
+            resolutions: { '720p (HD)': freshDirect }
+          }
+        });
+      }
+    }
 
     const r = await client.get(watchUrl);
     const html = r.data;
@@ -1553,73 +1646,59 @@ app.get('/api/stream-url', async (req, res) => {
               }
             });
           }
-          let rawStream = matched.play_url || matched.direct_play_url || Object.values(resolutions)[0];
-          if (rawStream) {
-            if (rawStream.startsWith('/')) rawStream = 'https://stream.narto-drama.com' + rawStream;
-            streamUrl = rawStream;
-          }
         }
-      } catch (e) { }
-    }
 
-    if (!streamUrl) {
-      const $ = cheerio.load(html);
-      streamUrl = $('video source').attr('src') || $('video').attr('src');
-    }
-
-    if (!streamUrl) {
-      const m3u8Match = html.match(/https?:\\?\/\\?\/[^"'`]+\.(?:m3u8|mp4)[^"'`]+/g);
-      if (m3u8Match && m3u8Match.length > 0) {
-        streamUrl = m3u8Match[0].replace(/\\/g, '');
-      }
-    }
-
-    // Health probe & Edge refresh-source fallback for expired tokens or empty streams
-    let isHealthy = false;
-    if (streamUrl) {
-      try {
-        const probeRes = await axios.get(streamUrl, {
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            'Referer': 'https://narto-drama.com/',
-            'Range': 'bytes=0-10'
-          },
-          timeout: 3000,
-          validateStatus: () => true
-        });
-        if (probeRes.status === 200 || probeRes.status === 206) {
-          isHealthy = true;
-        }
-      } catch (e) { }
-    }
-
-    if (!isHealthy) {
-      try {
-        const u = new URL(watchUrl);
-        const pathname = u.pathname.replace(/\/+$/, '');
-        const edgeRsUrl = `https://edge.narto-drama.com/e/rs${pathname}/refresh-source?force=1&lang=id-ID`;
-        const rsRes = await client.get(edgeRsUrl, {
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-            'Referer': watchUrl
-          },
-          timeout: 6000
-        });
-        if (rsRes.data && rsRes.data.ok && rsRes.data.play_url) {
-          streamUrl = rsRes.data.play_url;
-          if (rsRes.data.multi_resolutions && rsRes.data.multi_resolutions.length > 0) {
-            rsRes.data.multi_resolutions.forEach(mr => {
-              if (mr.stream_url) resolutions[mr.label || 'HD'] = mr.stream_url;
+        // Priority candidates: direct_play_url (permanent CDN) is prioritized over play_url (often has expired auth_key)
+        const candidates = [];
+        if (matched) {
+          if (matched.direct_play_url) candidates.push(matched.direct_play_url);
+          if (matched.multi_resolutions && matched.multi_resolutions.length > 0) {
+            matched.multi_resolutions.forEach(mr => {
+              if (mr.stream_url) candidates.push(mr.stream_url);
             });
           }
+          if (matched.play_url) candidates.push(matched.play_url);
         }
-      } catch (e) {
-        console.warn('Edge refresh-source fallback error:', e.message);
-      }
+        if (Object.values(resolutions).length > 0) {
+          candidates.push(...Object.values(resolutions));
+        }
+
+        if (candidates.length === 0) {
+          const $ = cheerio.load(html);
+          const s = $('video source').attr('src') || $('video').attr('src');
+          if (s) candidates.push(s);
+          const m3u8Match = html.match(/https?:\\?\/\\?\/[^"'`]+\.(?:m3u8|mp4)[^"'`]+/g);
+          if (m3u8Match) {
+            m3u8Match.forEach(u => candidates.push(u.replace(/\\/g, '')));
+          }
+        }
+
+        const normalizedCandidates = [...new Set(candidates.filter(Boolean))].map(u => {
+          if (u.startsWith('/')) return 'https://cdn.narto-drama.com' + u;
+          return u;
+        });
+
+        // Select the first healthy, working stream candidate
+        for (const cand of normalizedCandidates) {
+          if (await checkStreamHealth(cand, watchUrl)) {
+            streamUrl = cand;
+            break;
+          }
+        }
+
+        // If all candidates in HTML failed (e.g. expired tokens), fetch fresh stream from Edge
+        if (!streamUrl) {
+          console.log(`[Stream-Url] All scraped candidates 403/invalid for ${watchUrl}, auto-refreshing fresh stream from Edge...`);
+          streamUrl = await fetchFreshStreamFromEdge(watchUrl, false);
+          if (!streamUrl) {
+            streamUrl = await fetchFreshStreamFromEdge(watchUrl, true);
+          }
+        }
+      } catch (e) { }
     }
 
     if (!streamUrl) {
-      return res.status(404).json({ status: false, error: 'Stream URL not found' });
+      return res.status(404).json({ status: false, error: 'Stream URL not found or upstream video unavailable' });
     }
 
     res.json({
@@ -1634,9 +1713,6 @@ app.get('/api/stream-url', async (req, res) => {
   }
 });
 
-// ==========================================
-// 6. Enhanced HLS / Video Proxy Endpoint (/api/proxy-stream)
-// ==========================================
 // ==========================================
 // 6. Enhanced HLS / Video Proxy Endpoint (/api/proxy-stream)
 // ==========================================
@@ -1659,7 +1735,7 @@ app.all('/api/proxy-stream', async (req, res) => {
   try {
     const isM3u8 = targetUrl.includes('.m3u8') || targetUrl.includes('/playlist') || targetUrl.includes('.m3u');
 
-    // Note: Do NOT forward 'Origin' to CDN/video servers as CDNs like Cloudflare/Melolo reject video GET with 410 Link Expired
+    // Note: Do NOT forward 'Origin' to CDN/video servers as CDNs reject video GET with 410 Link Expired
     const headers = {
       'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
       'Referer': watchReferer,
@@ -1681,6 +1757,23 @@ app.all('/api/proxy-stream', async (req, res) => {
 
     if (response.status >= 400) {
       console.warn(`Upstream video responded with ${response.status} for ${targetUrl}`);
+
+      // Auto-Healing: If upstream returned 403 or 410 (expired token/CDN auth), auto-refresh from Edge on the fly!
+      if ((response.status === 403 || response.status === 410) && watchReferer && watchReferer.includes('/detail/')) {
+        console.log(`[Proxy Auto-Refresh] 403/410 Forbidden detected. Auto-refreshing fresh stream from Edge for ${watchReferer}...`);
+        try {
+          const freshUrl = await fetchFreshStreamFromEdge(watchReferer, true);
+          if (freshUrl && freshUrl !== targetUrl) {
+            console.log(`[Proxy Auto-Refresh] Successfully refreshed stream URL to: ${freshUrl}`);
+            const newProxyUrl = `/api/proxy-stream?url=${encodeURIComponent(freshUrl)}&referer=${encodeURIComponent(watchReferer)}`;
+            return res.redirect(302, newProxyUrl);
+          }
+        } catch (rfErr) {
+          console.warn('[Proxy Auto-Refresh] On-the-fly refresh failed:', rfErr.message);
+        }
+      }
+
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       return res.status(response.status).send(`Upstream returned ${response.status}`);
     }
 
@@ -1721,9 +1814,9 @@ app.all('/api/proxy-stream', async (req, res) => {
       res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
       return res.send(rewrittenPlaylist);
     } else {
-      // Critical fix for video streaming: Disable socket timeout so long video streams do NOT abort after 15s of client buffering
+      // Video streaming socket settings: Keep-alive with 45s idle timeout so orphaned sockets close
       if (response.data && response.data.socket) {
-        response.data.socket.setTimeout(0);
+        response.data.socket.setTimeout(45000);
         if (typeof response.data.socket.setKeepAlive === 'function') {
           response.data.socket.setKeepAlive(true, 10000);
         }
@@ -1748,16 +1841,21 @@ app.all('/api/proxy-stream', async (req, res) => {
         return res.end();
       }
 
-      // Cleanup upstream stream if client disconnects or aborts/seeks
-      req.on('close', () => {
+      // Cleanup upstream stream whenever client disconnects, aborts, seeks, or finishes
+      const cleanupStream = () => {
         if (response.data && typeof response.data.destroy === 'function') {
           response.data.destroy();
         }
-      });
+      };
+
+      req.on('close', cleanupStream);
+      res.on('close', cleanupStream);
+      res.on('finish', cleanupStream);
 
       // Handle stream errors safely without leaving unclosed sockets
       response.data.on('error', (streamErr) => {
         console.warn(`Upstream stream error for ${targetUrl}:`, streamErr.message);
+        cleanupStream();
         if (!res.headersSent) {
           res.status(502).end();
         } else {

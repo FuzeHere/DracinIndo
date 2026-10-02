@@ -443,13 +443,18 @@ class MainWindow(QMainWindow, Ui_AnimeIndo):
 
 class AnimeInfo(QDialog, Ui_AnimeInfo):
 	play_next_signal = pyqtSignal(int)
+	mpv_finished_signal = pyqtSignal(int, int)
+	stream_ready_signal = pyqtSignal(str, str)
 
 	def __init__(self, parent=None):
 		super().__init__(parent)
 		self.setupUi(self)
 		self.setWindowTitle("Detail Drama - DracinIndo")
 
+		self.current_stream_dialog = None
 		self.play_next_signal.connect(self.playNextEpisode)
+		self.mpv_finished_signal.connect(self.onMpvFinished)
+		self.stream_ready_signal.connect(self.onStreamReady)
 		self.AnimeEps.itemClicked.connect(self.getQuality)
 		self.StreamingBtn.clicked.connect(self.doStreaming)
 		self.DownloadBtn.clicked.connect(self.doDownload)
@@ -720,17 +725,26 @@ class AnimeInfo(QDialog, Ui_AnimeInfo):
 			self.enabledAll()
 			return
 
+		if self.current_stream_dialog:
+			try:
+				self.current_stream_dialog.close()
+			except Exception:
+				pass
+			self.current_stream_dialog = None
+
 		dialog = Streaming(self)
-		dialog.setWindowModality(Qt.ApplicationModal)
-		dialog.setWindowFlag(Qt.WindowCloseButtonHint, False)
+		dialog.setWindowModality(Qt.NonModal)
+		dialog.setWindowFlag(Qt.WindowCloseButtonHint, True)
 		dialog.show()
+		self.current_stream_dialog = dialog
+
 		printd("Fetching stream for: " + targeturl)
 		try:
 			zdirect = getStream(targeturl)
 			if not zdirect:
 				zdirect = targeturl
 			ep_url = self.AnimeEps.currentItem().statusTip() if self.AnimeEps.currentItem() else ""
-			t = threading.Thread(target=self.start_mpv, name="MPV Player", args=(zdirect, ep_url, dialog,))
+			t = threading.Thread(target=self.start_mpv, name="MPV Player", args=(zdirect, ep_url,), daemon=True)
 			t.start()
 
 			# Save history
@@ -751,7 +765,9 @@ class AnimeInfo(QDialog, Ui_AnimeInfo):
 			alert.setWindowTitle("Peringatan")
 			alert.setText(str(err))
 			alert.exec()
-			dialog.close()
+			if self.current_stream_dialog:
+				self.current_stream_dialog.close()
+				self.current_stream_dialog = None
 			self.enabledAll()
 
 	def doDownload(self, data):
@@ -816,16 +832,37 @@ class AnimeInfo(QDialog, Ui_AnimeInfo):
 				ep_url = item.statusTip()
 				if ep_url:
 					printd(f"Auto-playing episode at index {next_row}: {ep_url}")
-					dl_dict = getDownload(ep_url)
-					stream_url = next(iter(dl_dict.values())) if dl_dict else ep_url
-					dialog = Streaming(self)
-					dialog.setWindowModality(Qt.ApplicationModal)
-					dialog.setWindowFlag(Qt.WindowCloseButtonHint, False)
-					dialog.show()
-					t = threading.Thread(target=self.start_mpv, name="MPV Player", args=(stream_url, ep_url, dialog,))
-					t.start()
+					self.disabledAll()
+					if self.current_stream_dialog:
+						try:
+							self.current_stream_dialog.close()
+						except Exception:
+							pass
+						self.current_stream_dialog = None
 
-	def start_mpv(self, url, watch_url, dialog):
+					dialog = Streaming(self)
+					dialog.setWindowModality(Qt.NonModal)
+					dialog.show()
+					self.current_stream_dialog = dialog
+
+					# Run network fetch in background thread so Qt GUI never freezes!
+					def fetch_next_stream():
+						try:
+							dl_dict = getDownload(ep_url)
+							stream_url = next(iter(dl_dict.values())) if dl_dict else ep_url
+							zdirect = getStream(stream_url) or stream_url
+							self.stream_ready_signal.emit(zdirect, ep_url)
+						except Exception as err:
+							printd("fetch_next_stream error: " + str(err))
+							self.mpv_finished_signal.emit(-1, next_row)
+
+					threading.Thread(target=fetch_next_stream, daemon=True).start()
+
+	def onStreamReady(self, stream_url, ep_url):
+		t = threading.Thread(target=self.start_mpv, name="MPV Player", args=(stream_url, ep_url,), daemon=True)
+		t.start()
+
+	def start_mpv(self, url, watch_url):
 		mpv_cmd = get_mpv_cmd()
 		printd("Launching MPV: " + mpv_cmd + " " + url)
 
@@ -853,8 +890,18 @@ class AnimeInfo(QDialog, Ui_AnimeInfo):
 			except Exception as b_err:
 				printd("Browser open error: " + str(b_err))
 
-		dialog.close()
-		curr_row = self.AnimeEps.currentRow()
+		# Safely emit signal to main GUI thread - zero UI manipulation from secondary thread!
+		self.mpv_finished_signal.emit(exit_code, self.AnimeEps.currentRow())
+
+	def onMpvFinished(self, exit_code, curr_row):
+		# Safely close dialog on the main GUI thread
+		if self.current_stream_dialog:
+			try:
+				self.current_stream_dialog.close()
+			except Exception:
+				pass
+			self.current_stream_dialog = None
+
 		if self.AnimeEps.currentItem():
 			eptitle = self.AnimeEps.currentItem().text()
 			if "√" not in eptitle:
@@ -863,7 +910,7 @@ class AnimeInfo(QDialog, Ui_AnimeInfo):
 
 		# Auto-play next episode if video finished playing naturally (exit_code 0)
 		if exit_code == 0 and curr_row >= 0 and curr_row < self.AnimeEps.count() - 1:
-			self.play_next_signal.emit(curr_row + 1)
+			self.playNextEpisode(curr_row + 1)
 
 
 class Streaming(QDialog, Ui_Streaming):

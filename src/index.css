@@ -372,3 +372,13 @@ h1, h2, h3, h4, h5, h6, .font-heading {
   0% { background-position: 200% 0; }
   100% { background-position: -200% 0; }
 }
+
+/* Fullscreen Video Player Presentation */
+:fullscreen, :-webkit-full-screen {
+  width: 100vw !important;
+  height: 100vh !important;
+  background-color: #000000 !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  overflow: hidden !important;
+}
