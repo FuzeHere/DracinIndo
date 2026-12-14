@@ -12,7 +12,7 @@ export default function App() {
   const [activeTab, setActiveTab] = useState('home');
 
   const [providers, setProviders] = useState([]);
-  const [selectedProvider, setSelectedProvider] = useState('nartodrama');
+  const [selectedProvider, setSelectedProvider] = useState('melolo');
 
   const [dramas, setDramas] = useState([]);
   const [genres, setGenres] = useState([]);
@@ -118,9 +118,9 @@ export default function App() {
     axios.get(endpoint)
       .then(res => {
         if (res.data.status) {
-          if ((!res.data.data || res.data.data.length === 0) && selectedProvider !== 'nartodrama' && !searchQuery) {
-            console.warn(`Provider ${selectedProvider} returned empty, auto-switching to NartoDrama`);
-            setSelectedProvider('nartodrama');
+          if ((!res.data.data || res.data.data.length === 0) && selectedProvider !== 'melolo' && !searchQuery) {
+            console.warn(`Provider ${selectedProvider} returned empty, auto-switching to MeloLo`);
+            setSelectedProvider('melolo');
           } else {
             setDramas(res.data.data || []);
           }
@@ -128,8 +128,8 @@ export default function App() {
       })
       .catch(err => {
         console.error('Dramas fetch error:', err);
-        if (selectedProvider !== 'nartodrama') {
-          setSelectedProvider('nartodrama');
+        if (selectedProvider !== 'melolo') {
+          setSelectedProvider('melolo');
         }
       })
       .finally(() => setLoading(false));
@@ -172,7 +172,7 @@ export default function App() {
   const isBookmarked = (drama) => bookmarks.some(b => (b.id === drama.id || b.url === drama.url));
 
   const featuredDrama = dramas.length > 0 ? dramas[0] : null;
-  const currentProviderObj = providers.find(p => p.id === selectedProvider) || { name: 'DramaBox' };
+  const currentProviderObj = providers.find(p => p.id === selectedProvider) || { name: 'MeloLo' };
 
   return (
     <div className="min-h-screen bg-[#07070B] text-white flex flex-col font-sans selection:bg-rose-600 selection:text-white bg-mesh-glow">
@@ -468,7 +468,7 @@ export default function App() {
           <div className="flex items-center gap-6 text-xs text-gray-400">
             <span className="flex items-center gap-1.5">
               <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
-              NunoDrama REST Gateway Active
+              Sansekai API Gateway Active
             </span>
             <span>•</span>
             <span>30+ Platforms Supported</span>

@@ -16,6 +16,7 @@ const providerLabels = {
   nunodrama: 'NunoDrama',
   netshort: 'NetShort',
   freereels: 'FreeReels',
+  flickreels: 'FlickReels',
   animex: 'AnimeX',
   nartodrama: 'NartoDrama'
 };

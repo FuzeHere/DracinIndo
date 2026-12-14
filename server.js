@@ -2,12 +2,37 @@ import express from 'express';
 import cors from 'cors';
 import axios from 'axios';
 import * as cheerio from 'cheerio';
+import fs from 'fs';
+import path from 'path';
 import { URL } from 'url';
+
+// Lightweight .env loader (no external dotenv dependency required)
+try {
+  const envPath = path.join(process.cwd(), '.env');
+  if (fs.existsSync(envPath)) {
+    const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const eqIdx = line.indexOf('=');
+      if (eqIdx === -1) continue;
+      const key = line.slice(0, eqIdx).trim();
+      let val = line.slice(eqIdx + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+        val = val.slice(1, -1);
+      }
+      if (key && process.env[key] === undefined) {
+        process.env[key] = val;
+      }
+    }
+  }
+} catch (e) {}
 
 const app = express();
 const PORT = process.env.PORT || 3001;
 const NARTO_HOST = 'https://narto-drama.com';
 const NARTO_API_KEY = process.env.NARTO_API_KEY || 'dracinindo-narto-access';
+const SANSEKAI_API_KEY = (process.env.SANSEKAI_API_KEY || '').trim();
 const NUNO_API_BASE = 'https://redmi.nunodrama.my.id';
 
 app.use(cors());
@@ -78,16 +103,43 @@ client.interceptors.request.use((config) => {
   return config;
 });
 
-// Sansekai API Client (Upstream provider for PineDrama, DramaNova, MeloLo, DramaBox Dub Indo, GoodShort)
+// Sansekai API Client (Upstream provider for MeloLo, DramaBox, PineDrama, ReelShort, NetShort, GoodShort, etc.)
 const SANSEKAI_API_BASE = 'https://api.sansekai.my.id/api';
 const sansekaiClient = axios.create({
   baseURL: SANSEKAI_API_BASE,
-  timeout: 8000,
+  timeout: 15000,
   headers: {
     'User-Agent': 'okhttp/4.12.0',
     'Accept': 'application/json, text/plain, */*'
   }
 });
+
+sansekaiClient.interceptors.request.use((config) => {
+  if (SANSEKAI_API_KEY) {
+    config.params = { ...(config.params || {}), apikey: SANSEKAI_API_KEY };
+  }
+  return config;
+});
+
+function handleSansekaiStreamError(err, res) {
+  const status = err?.response?.status;
+  if (status === 401 || err?.response?.data?.error === 'Unauthorized') {
+    res.status(401).json({
+      status: false,
+      requiresApiKey: true,
+      error: 'Endpoint stream Sansekai membutuhkan SANSEKAI_API_KEY (gratis via https://t.me/mugenginga). Tambahkan SANSEKAI_API_KEY=<key> di file .env lalu restart server.'
+    });
+    return true;
+  }
+  if (status === 429) {
+    res.status(429).json({
+      status: false,
+      error: 'Batas permintaan Sansekai API (10 req/menit) tercapai. Tunggu sebentar lalu coba lagi.'
+    });
+    return true;
+  }
+  return false;
+}
 
 // In-Memory API Cache to stay well within rate limits and ensure ultra-fast responses
 const apiCache = new Map();
@@ -104,24 +156,20 @@ function setCached(key, data, ttlMs = 4 * 60 * 1000) {
   apiCache.set(key, { data, expiry: Date.now() + ttlMs });
 }
 
-// Supported Providers Registry - NartoDrama is active & prioritized
+// Supported Providers Registry - Sansekai-backed providers prioritized
 const PROVIDERS = [
-  { id: 'nartodrama', name: 'NartoDrama', tag: 'Aktif & Rekomendasi', popular: true, icon: 'Flame' },
-  { id: 'dramabox', name: 'DramaBox', tag: 'Short Drama', popular: true, icon: 'Crown' },
+  { id: 'melolo', name: 'MeloLo', tag: 'Aktif • Sansekai', popular: true, icon: 'Heart' },
   { id: 'dramabox_dubindo', name: 'DramaBox Dub Indo', tag: 'Sulih Suara', popular: true, icon: 'Crown' },
+  { id: 'dramabox', name: 'DramaBox', tag: 'Short Drama', popular: true, icon: 'Crown' },
   { id: 'pinedrama', name: 'PineDrama', tag: 'Trending Drama', popular: true, icon: 'Sparkles' },
-  { id: 'microdrama', name: 'MicroDrama', tag: 'Short Drama', popular: true, icon: 'Flame' },
-  { id: 'sodareels', name: 'SodaReels', tag: 'Short Drama', popular: true, icon: 'Film' },
   { id: 'reelshortv2', name: 'ReelShort', tag: 'Short Drama', popular: true, icon: 'Zap' },
-  { id: 'shortmax_v2', name: 'ShortMax', tag: 'Short Drama', popular: true, icon: 'Film' },
-  { id: 'dramanova', name: 'DramaNova', tag: 'Short Drama', popular: false, icon: 'Film' },
+  { id: 'netshort', name: 'NetShort', tag: 'Short Drama', popular: true, icon: 'Flame' },
+  { id: 'flickreels', name: 'FlickReels', tag: 'Short Drama', popular: true, icon: 'Sparkles' },
   { id: 'goodshort', name: 'GoodShort', tag: 'Short Drama', popular: false, icon: 'Heart' },
-  { id: 'melolo', name: 'MeloLo', tag: 'Short Drama', popular: false, icon: 'Heart' },
-  { id: 'wetv', name: 'WeTV', tag: 'Series & Drama', popular: true, icon: 'Tv' },
-  { id: 'nunodrama', name: 'NunoDrama', tag: 'Aggregated', popular: true, icon: 'Sparkles' },
-  { id: 'netshort', name: 'NetShort', tag: 'Short Drama', popular: false, icon: 'Flame' },
   { id: 'freereels', name: 'FreeReels', tag: 'Short Drama', popular: false, icon: 'Play' },
-  { id: 'animex', name: 'AnimeX', tag: 'Anime Sub Indo', popular: true, icon: 'Clapperboard' }
+  { id: 'shortmax_v2', name: 'ShortMax', tag: 'Short Drama', popular: false, icon: 'Film' },
+  { id: 'dramanova', name: 'DramaNova', tag: 'Short Drama', popular: false, icon: 'Film' },
+  { id: 'nartodrama', name: 'NartoDrama', tag: 'Opsional', popular: false, icon: 'Flame' }
 ];
 
 app.get('/api/providers', (req, res) => {
@@ -139,7 +187,18 @@ function cleanImageUrl(src) {
 // Helper: Universal List Extractor for varying API response formats
 function extractList(raw) {
   if (!raw) return [];
-  if (Array.isArray(raw)) return raw;
+  if (Array.isArray(raw)) {
+    if (raw.some(item => item && Array.isArray(item.contentInfos))) {
+      const flattened = [];
+      raw.forEach(item => {
+        if (item && Array.isArray(item.contentInfos)) {
+          flattened.push(...item.contentInfos);
+        }
+      });
+      return flattened;
+    }
+    return raw;
+  }
   if (Array.isArray(raw.data)) return raw.data;
   if (Array.isArray(raw.books)) return raw.books;
   if (Array.isArray(raw.collections)) return raw.collections;
@@ -158,6 +217,20 @@ function extractList(raw) {
       return extracted;
     }
     if (Array.isArray(raw.data.books)) return raw.data.books;
+    if (Array.isArray(raw.data.lists)) return raw.data.lists;
+    if (Array.isArray(raw.data.items)) return raw.data.items;
+    if (Array.isArray(raw.data.list)) return raw.data.list;
+    if (Array.isArray(raw.data.records)) {
+      const extracted = [];
+      raw.data.records.forEach(rec => {
+        if (rec && Array.isArray(rec.items)) {
+          extracted.push(...rec.items);
+        } else if (rec) {
+          extracted.push(rec);
+        }
+      });
+      return extracted;
+    }
     if (Array.isArray(raw.data.rows)) return raw.data.rows;
     if (Array.isArray(raw.data.collections)) return raw.data.collections;
     if (Array.isArray(raw.data.data)) return raw.data.data;
@@ -180,10 +253,10 @@ function extractList(raw) {
 // Helper: Universal Catalog Item Normalizer
 function normalizeItem(b, provider) {
   if (!b) return null;
-  const id = String(b.collection_id || b.book_id || b.bookId || b.dramaId || b.id || b.db_id || b.dlit || '');
-  const title = b.book_name || b.bookName || b.title || b.book_title || b.name || b.dramaName || 'Short Drama';
-  const cover = b.thumb_url || b.coverWap || b.cover_url || b.cover || b.cover_h || b.coverW || b.book_pic || b.image || '';
-  const epsNum = b.serial_count || b.chapterCount || b.chapter_count || b.total_episodes || b.totalEpisodes || b.num_videos || b.episodeCount || b.episode_count || b.totalEpisode || '';
+  const id = String(b.collection_id || b.book_id || b.bookId || b.dramaId || b.playlet_id || b.shortPlayId || b.key || b.id || b.db_id || b.dlit || '');
+  const title = b.book_name || b.bookName || b.shortPlayName || b.title || b.book_title || b.name || b.dramaName || 'Short Drama';
+  const cover = b.thumb_url || b.coverWap || b.cover_url || b.cover || b.cover_h || b.coverW || b.book_pic || b.shortPlayCover || b.image || (Array.isArray(b.cover_urls) ? b.cover_urls[0] : '') || '';
+  const epsNum = b.serial_count || b.chapterCount || b.chapter_count || b.total_episodes || b.totalEpisodes || b.num_videos || b.episodeCount || b.episode_count || b.totalEpisode || b.upload_num || b.episode_cnt || '';
   const episode = epsNum ? `${epsNum} Eps` : (b.episode || 'Full');
   const description = b.abstract || b.description || b.introduction || b.special_desc || b.summary || b.subtitle || b.synopsis || b.intro || '';
 
@@ -202,7 +275,7 @@ function normalizeItem(b, provider) {
 // 1. Unified Ongoing / Foryou Dramas Endpoint
 // ==========================================
 app.get('/api/ongoing', async (req, res) => {
-  const provider = req.query.provider || 'nartodrama';
+  const provider = req.query.provider || 'melolo';
   const page = parseInt(req.query.page || '1');
   const genreUrl = req.query.genreUrl || '';
   const cacheKey = `ongoing:${provider}:${page}:${genreUrl}`;
@@ -231,9 +304,11 @@ app.get('/api/ongoing', async (req, res) => {
 
       const items = [];
       const seen = new Set();
+      let fulfilledCount = 0;
 
       for (const r of responses) {
         if (r.status !== 'fulfilled') continue;
+        fulfilledCount++;
         const $ = cheerio.load(r.value.data);
 
         $('a[href*="/detail/"]').each((_, el) => {
@@ -264,16 +339,25 @@ app.get('/api/ongoing', async (req, res) => {
         });
       }
 
+      if (items.length === 0 && fulfilledCount === 0) {
+        return res.status(502).json({
+          status: false,
+          provider: 'nartodrama',
+          error: 'NartoDrama tidak dapat diakses dari jaringan saat ini.',
+          data: []
+        });
+      }
+
       const payload = { status: true, provider: 'nartodrama', data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
+      if (items.length > 0) setCached(cacheKey, payload, 5 * 60 * 1000);
       return res.json(payload);
     }
     if (provider === 'dramabox_dubindo') {
       const r = await sansekaiClient.get(`/dramabox/dubindo?classify=terpopuler&page=${page}&lang=id`);
-      const books = Array.isArray(r.data) ? r.data : (r.data.data || r.data.books || []);
+      const books = extractList(r.data);
       const items = books.map(b => normalizeItem(b, 'dramabox_dubindo')).filter(Boolean);
       const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 5 * 60 * 1000);
+      if (items.length > 0) setCached(cacheKey, payload, 5 * 60 * 1000);
       return res.json(payload);
     }
 
@@ -281,23 +365,23 @@ app.get('/api/ongoing', async (req, res) => {
       let books = [];
       try {
         const r = await sansekaiClient.get(`/pinedrama/foryou?cursor=${page}`);
-        books = r.data.collections || r.data.data || [];
+        books = extractList(r.data);
       } catch (e) {
         const r2 = await sansekaiClient.get('/pinedrama/trending');
-        books = r2.data.collections || r2.data.data || [];
+        books = extractList(r2.data);
       }
       const items = books.map(b => normalizeItem(b, 'pinedrama')).filter(Boolean);
       const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 5 * 60 * 1000);
+      if (items.length > 0) setCached(cacheKey, payload, 5 * 60 * 1000);
       return res.json(payload);
     }
 
     if (provider === 'dramanova') {
       const r = await sansekaiClient.get('/dramanova/home');
-      const books = r.data.rows || r.data.data || (Array.isArray(r.data) ? r.data : []);
+      const books = extractList(r.data);
       const items = books.map(b => normalizeItem(b, 'dramanova')).filter(Boolean);
       const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 5 * 60 * 1000);
+      if (items.length > 0) setCached(cacheKey, payload, 5 * 60 * 1000);
       return res.json(payload);
     }
 
@@ -305,86 +389,64 @@ app.get('/api/ongoing', async (req, res) => {
       let books = [];
       try {
         const r = await sansekaiClient.get('/goodshort/trending');
-        books = r.data.data || r.data.books || (Array.isArray(r.data) ? r.data : []);
+        books = extractList(r.data);
       } catch (e) {
-        const r2 = await sansekaiClient.get('/goodshort/latest');
-        books = r2.data.data || (Array.isArray(r2.data) ? r2.data : []);
+        try {
+          const r2 = await sansekaiClient.get('/goodshort/foryou');
+          books = extractList(r2.data);
+        } catch (e2) {
+          const r3 = await sansekaiClient.get('/goodshort/latest');
+          books = extractList(r3.data);
+        }
       }
       const items = books.map(b => normalizeItem(b, 'goodshort')).filter(Boolean);
       const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 5 * 60 * 1000);
+      if (items.length > 0) setCached(cacheKey, payload, 5 * 60 * 1000);
       return res.json(payload);
     }
 
     if (provider === 'dramabox') {
       let books = [];
       try {
-        const r = await client.get(`${NUNO_API_BASE}/api/dramabox/foryou?page=${page}`, { timeout: 6000 });
+        const r = await sansekaiClient.get('/dramabox/foryou');
         books = extractList(r.data);
       } catch (e) {
-        console.warn(`[Fallback] DramaBox upstream (${e.message}), fetching Sansekai Dub Indo...`);
-        try {
-          const r2 = await sansekaiClient.get(`/dramabox/dubindo?classify=terpopuler&page=${page}&lang=id`);
-          books = extractList(r2.data);
-        } catch (e2) {}
+        const r2 = await sansekaiClient.get(`/dramabox/dubindo?classify=terpopuler&page=${page}&lang=id`);
+        books = extractList(r2.data);
       }
       const items = books.map(b => normalizeItem(b, 'dramabox')).filter(Boolean);
       const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
-      return res.json(payload);
-    }
-
-    if (provider === 'microdrama') {
-      const r = await client.get(`${NUNO_API_BASE}/api/microdrama/foryou?page=${page}&limit=21`);
-      const books = r.data.data || r.data || [];
-      const items = (Array.isArray(books) ? books : []).map(b => normalizeItem(b, 'microdrama')).filter(Boolean);
-      const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
-      return res.json(payload);
-    }
-
-    if (provider === 'sodareels') {
-      const r = await client.get(`${NUNO_API_BASE}/api/sodareels/foryou?page=${page}&limit=21`);
-      const books = r.data.data || r.data || [];
-      const items = (Array.isArray(books) ? books : []).map(b => normalizeItem(b, 'sodareels')).filter(Boolean);
-      const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
+      if (items.length > 0) setCached(cacheKey, payload, 5 * 60 * 1000);
       return res.json(payload);
     }
 
     if (provider === 'reelshortv2' || provider === 'reelshort') {
-      const r = await client.get(`${NUNO_API_BASE}/api/reelshortv2/foryou?page=${page}`);
-      const books = r.data.books || [];
+      let books = [];
+      try {
+        const r = await sansekaiClient.get('/reelshort/foryou');
+        books = extractList(r.data);
+      } catch (e) {
+        const r2 = await sansekaiClient.get('/reelshort/homepage');
+        books = extractList(r2.data);
+      }
       const items = books.map(b => normalizeItem(b, 'reelshortv2')).filter(Boolean);
-      const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
+      const payload = { status: true, provider: 'reelshortv2', data: items };
+      if (items.length > 0) setCached(cacheKey, payload, 5 * 60 * 1000);
       return res.json(payload);
     }
 
     if (provider === 'shortmax_v2' || provider === 'shortmax') {
-      const r = await client.get(`${NUNO_API_BASE}/api/shortmax_v2/foryou?page=${page}`);
-      const books = r.data.data || r.data || [];
-      const items = (Array.isArray(books) ? books : []).map(b => normalizeItem(b, 'shortmax_v2')).filter(Boolean);
-      const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
-      return res.json(payload);
-    }
-
-    if (provider === 'wetv') {
-      const r = await client.get(`${NUNO_API_BASE}/api/wetv/foryou`);
-      const books = r.data.data || r.data || [];
-      const items = (Array.isArray(books) ? books : []).map(b => normalizeItem(b, 'wetv')).filter(Boolean);
-      const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
-      return res.json(payload);
-    }
-
-    if (provider === 'nunodrama') {
-      const r = await client.get(`${NUNO_API_BASE}/api/nunodrama/foryou?count=20`);
-      const books = r.data.data || [];
-      const items = books.map(b => normalizeItem(b, 'nunodrama')).filter(Boolean);
-      const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
+      let books = [];
+      try {
+        const r = await sansekaiClient.get('/shortmax/foryou');
+        books = extractList(r.data);
+      } catch (e) {
+        const r2 = await sansekaiClient.get('/shortmax/latest');
+        books = extractList(r2.data);
+      }
+      const items = books.map(b => normalizeItem(b, 'shortmax_v2')).filter(Boolean);
+      const payload = { status: true, provider: 'shortmax_v2', data: items };
+      if (items.length > 0) setCached(cacheKey, payload, 5 * 60 * 1000);
       return res.json(payload);
     }
 
@@ -392,25 +454,38 @@ app.get('/api/ongoing', async (req, res) => {
       let books = [];
       try {
         const r = await sansekaiClient.get('/netshort/theaters');
-        books = r.data.dataList || r.data.data || (Array.isArray(r.data) ? r.data : []);
+        books = extractList(r.data);
       } catch (e) {
-        const r2 = await client.get(`${NUNO_API_BASE}/api/netshort/all?page=${page}&page_size=20`).catch(() =>
-          client.get(`${NUNO_API_BASE}/api/netshort/foryou?page=${page}`)
-        );
-        books = r2.data.dataList || r2.data.data || r2.data.books || r2.data || [];
+        const r2 = await sansekaiClient.get('/netshort/foryou');
+        books = extractList(r2.data);
       }
-      const items = (Array.isArray(books) ? books : []).map(b => normalizeItem(b, 'netshort')).filter(Boolean);
+      const items = books.map(b => normalizeItem(b, 'netshort')).filter(Boolean);
       const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
+      if (items.length > 0) setCached(cacheKey, payload, 5 * 60 * 1000);
       return res.json(payload);
     }
 
     if (provider === 'freereels') {
-      const r = await client.get(`${NUNO_API_BASE}/api/freereels/foryou`);
-      const books = r.data.data || r.data || [];
-      const items = (Array.isArray(books) ? books : []).map(b => normalizeItem(b, 'freereels')).filter(Boolean);
+      const r = await sansekaiClient.get('/freereels/foryou');
+      const books = extractList(r.data);
+      const items = books.map(b => normalizeItem(b, 'freereels')).filter(Boolean);
       const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
+      if (items.length > 0) setCached(cacheKey, payload, 5 * 60 * 1000);
+      return res.json(payload);
+    }
+
+    if (provider === 'flickreels') {
+      let books = [];
+      try {
+        const r = await sansekaiClient.get('/flickreels/foryou');
+        books = extractList(r.data);
+      } catch (e) {
+        const r2 = await sansekaiClient.get('/flickreels/latest');
+        books = extractList(r2.data);
+      }
+      const items = books.map(b => normalizeItem(b, 'flickreels')).filter(Boolean);
+      const payload = { status: true, provider, data: items };
+      if (items.length > 0) setCached(cacheKey, payload, 5 * 60 * 1000);
       return res.json(payload);
     }
 
@@ -421,31 +496,16 @@ app.get('/api/ongoing', async (req, res) => {
         books = extractList(r.data);
       } catch (e) {
         try {
-          const r2 = await sansekaiClient.get('/melolo/latest');
+          const r2 = await sansekaiClient.get('/melolo/get-latest');
           books = extractList(r2.data);
         } catch (e2) {
-          const r3 = await client.get(`${NUNO_API_BASE}/api/melolo/foryou?page=${page}`).catch(() => null);
-          books = r3 ? extractList(r3.data) : [];
+          const r3 = await sansekaiClient.get('/melolo/trending');
+          books = extractList(r3.data);
         }
       }
       const items = books.map(b => normalizeItem(b, 'melolo')).filter(Boolean);
       const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
-      return res.json(payload);
-    }
-
-    if (provider === 'animex') {
-      const r = await client.get(`${NUNO_API_BASE}/api/animex/foryou`);
-      const sections = r.data.data || [];
-      let allDramas = [];
-      sections.forEach(sec => {
-        if (sec.dramas && Array.isArray(sec.dramas)) {
-          allDramas = allDramas.concat(sec.dramas);
-        }
-      });
-      const items = allDramas.map(b => normalizeItem(b, 'animex')).filter(Boolean);
-      const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
+      if (items.length > 0) setCached(cacheKey, payload, 5 * 60 * 1000);
       return res.json(payload);
     }
 
@@ -539,7 +599,7 @@ app.get('/api/genres', async (req, res) => {
 // ==========================================
 app.get('/api/search', async (req, res) => {
   const query = req.query.q || req.query.keyword || '';
-  const provider = req.query.provider || 'nartodrama';
+  const provider = req.query.provider || 'melolo';
 
   if (!query) return res.json({ status: true, data: [] });
 
@@ -591,11 +651,11 @@ app.get('/api/search', async (req, res) => {
       return res.json(payload);
     }
     if (provider === 'dramabox_dubindo' || provider === 'dramabox') {
-      const r = await client.get(`${NUNO_API_BASE}/api/dramabox/search?keyword=${encodeURIComponent(query)}`);
+      const r = await sansekaiClient.get(`/dramabox/search?query=${encodeURIComponent(query)}`);
       const books = extractList(r.data);
       const items = books.map(b => normalizeItem(b, provider)).filter(Boolean);
       const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
+      if (items.length > 0) setCached(cacheKey, payload, 3 * 60 * 1000);
       return res.json(payload);
     }
 
@@ -604,7 +664,7 @@ app.get('/api/search', async (req, res) => {
       const books = extractList(r.data);
       const items = books.map(b => normalizeItem(b, 'pinedrama')).filter(Boolean);
       const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
+      if (items.length > 0) setCached(cacheKey, payload, 3 * 60 * 1000);
       return res.json(payload);
     }
 
@@ -613,7 +673,7 @@ app.get('/api/search', async (req, res) => {
       const books = extractList(r.data);
       const items = books.map(b => normalizeItem(b, 'dramanova')).filter(Boolean);
       const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
+      if (items.length > 0) setCached(cacheKey, payload, 3 * 60 * 1000);
       return res.json(payload);
     }
 
@@ -622,92 +682,62 @@ app.get('/api/search', async (req, res) => {
       const books = extractList(r.data);
       const items = books.map(b => normalizeItem(b, 'goodshort')).filter(Boolean);
       const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
+      if (items.length > 0) setCached(cacheKey, payload, 3 * 60 * 1000);
       return res.json(payload);
-    }
-
-    if (provider === 'microdrama') {
-      const r = await client.get(`${NUNO_API_BASE}/api/microdrama/search?keyword=${encodeURIComponent(query)}&limit=20`);
-      const books = extractList(r.data);
-      const items = books.map(b => normalizeItem(b, 'microdrama')).filter(Boolean);
-      return res.json({ status: true, provider, data: items });
-    }
-
-    if (provider === 'sodareels') {
-      const r = await client.get(`${NUNO_API_BASE}/api/sodareels/search?keyword=${encodeURIComponent(query)}&limit=20`);
-      const books = extractList(r.data);
-      const items = books.map(b => normalizeItem(b, 'sodareels')).filter(Boolean);
-      return res.json({ status: true, provider, data: items });
     }
 
     if (provider === 'reelshortv2' || provider === 'reelshort') {
-      const r = await client.get(`${NUNO_API_BASE}/api/reelshortv2/search?word=${encodeURIComponent(query)}`);
+      const r = await sansekaiClient.get(`/reelshort/search?query=${encodeURIComponent(query)}`);
       const books = extractList(r.data);
       const items = books.map(b => normalizeItem(b, 'reelshortv2')).filter(Boolean);
-      return res.json({ status: true, provider, data: items });
-    }
-
-    if (provider === 'netshort') {
-      let books = [];
-      try {
-        const r = await sansekaiClient.get(`/netshort/search?query=${encodeURIComponent(query)}`);
-        books = extractList(r.data);
-      } catch (e) {
-        const r2 = await client.get(`${NUNO_API_BASE}/api/netshort/search?keyword=${encodeURIComponent(query)}`);
-        books = extractList(r2.data);
-      }
-      const items = books.map(b => normalizeItem(b, 'netshort')).filter(Boolean);
-      return res.json({ status: true, provider, data: items });
-    }
-
-    if (provider === 'nunodrama') {
-      const r = await client.get(`${NUNO_API_BASE}/api/nunodrama/search?keyword=${encodeURIComponent(query)}`);
-      const books = extractList(r.data);
-      const items = books.map(b => normalizeItem(b, 'nunodrama')).filter(Boolean);
-      return res.json({ status: true, provider, data: items });
-    }
-
-    if (provider === 'wetv') {
-      const r = await client.get(`${NUNO_API_BASE}/api/wetv/search?query=${encodeURIComponent(query)}`);
-      const books = extractList(r.data);
-      const items = books.map(b => normalizeItem(b, 'wetv')).filter(Boolean);
-      return res.json({ status: true, provider, data: items });
-    }
-
-    if (provider === 'shortmax_v2' || provider === 'shortmax') {
-      const r = await client.get(`${NUNO_API_BASE}/api/shortmax_v2/search?keyword=${encodeURIComponent(query)}`);
-      const books = extractList(r.data);
-      const items = books.map(b => normalizeItem(b, 'shortmax_v2')).filter(Boolean);
-      return res.json({ status: true, provider, data: items });
-    }
-
-    if (provider === 'freereels') {
-      const r = await client.get(`${NUNO_API_BASE}/api/freereels/search?keyword=${encodeURIComponent(query)}`);
-      const books = extractList(r.data);
-      const items = books.map(b => normalizeItem(b, 'freereels')).filter(Boolean);
-      return res.json({ status: true, provider, data: items });
-    }
-
-    if (provider === 'melolo') {
-      let books = [];
-      try {
-        const r = await sansekaiClient.get(`/melolo/search?query=${encodeURIComponent(query)}`);
-        books = extractList(r.data);
-      } catch (e) {
-        const r2 = await client.get(`${NUNO_API_BASE}/api/melolo/search?keyword=${encodeURIComponent(query)}`);
-        books = extractList(r2.data);
-      }
-      const items = books.map(b => normalizeItem(b, 'melolo')).filter(Boolean);
-      const payload = { status: true, provider, data: items };
-      setCached(cacheKey, payload, 3 * 60 * 1000);
+      const payload = { status: true, provider: 'reelshortv2', data: items };
+      if (items.length > 0) setCached(cacheKey, payload, 3 * 60 * 1000);
       return res.json(payload);
     }
 
-    if (provider === 'animex') {
-      const r = await client.get(`${NUNO_API_BASE}/api/animex/search?keyword=${encodeURIComponent(query)}`);
+    if (provider === 'netshort') {
+      const r = await sansekaiClient.get(`/netshort/search?query=${encodeURIComponent(query)}`);
       const books = extractList(r.data);
-      const items = books.map(b => normalizeItem(b, 'animex')).filter(Boolean);
-      return res.json({ status: true, provider, data: items });
+      const items = books.map(b => normalizeItem(b, 'netshort')).filter(Boolean);
+      const payload = { status: true, provider, data: items };
+      if (items.length > 0) setCached(cacheKey, payload, 3 * 60 * 1000);
+      return res.json(payload);
+    }
+
+    if (provider === 'shortmax_v2' || provider === 'shortmax') {
+      const r = await sansekaiClient.get(`/shortmax/search?query=${encodeURIComponent(query)}`);
+      const books = extractList(r.data);
+      const items = books.map(b => normalizeItem(b, 'shortmax_v2')).filter(Boolean);
+      const payload = { status: true, provider: 'shortmax_v2', data: items };
+      if (items.length > 0) setCached(cacheKey, payload, 3 * 60 * 1000);
+      return res.json(payload);
+    }
+
+    if (provider === 'freereels') {
+      const r = await sansekaiClient.get(`/freereels/search?query=${encodeURIComponent(query)}`);
+      const books = extractList(r.data);
+      const items = books.map(b => normalizeItem(b, 'freereels')).filter(Boolean);
+      const payload = { status: true, provider, data: items };
+      if (items.length > 0) setCached(cacheKey, payload, 3 * 60 * 1000);
+      return res.json(payload);
+    }
+
+    if (provider === 'flickreels') {
+      const r = await sansekaiClient.get(`/flickreels/search?query=${encodeURIComponent(query)}`);
+      const books = extractList(r.data);
+      const items = books.map(b => normalizeItem(b, 'flickreels')).filter(Boolean);
+      const payload = { status: true, provider, data: items };
+      if (items.length > 0) setCached(cacheKey, payload, 3 * 60 * 1000);
+      return res.json(payload);
+    }
+
+    if (provider === 'melolo') {
+      const r = await sansekaiClient.get(`/melolo/search?query=${encodeURIComponent(query)}`);
+      const books = extractList(r.data);
+      const items = books.map(b => normalizeItem(b, 'melolo')).filter(Boolean);
+      const payload = { status: true, provider, data: items };
+      if (items.length > 0) setCached(cacheKey, payload, 3 * 60 * 1000);
+      return res.json(payload);
     }
 
     // Default: NartoDrama Search API
@@ -753,7 +783,7 @@ function ensureEpisodeNumUrl(url) {
 }
 
 app.get('/api/episodes', async (req, res) => {
-  const provider = req.query.provider || 'nartodrama';
+  const provider = req.query.provider || 'melolo';
   const book_id = req.query.book_id || req.query.id;
   let targetUrl = req.query.url;
 
@@ -764,18 +794,32 @@ app.get('/api/episodes', async (req, res) => {
   try {
     if ((provider === 'dramabox' || provider === 'dramabox_dubindo') && book_id) {
       const [detailRes, epsRes] = await Promise.all([
-        client.get(`${NUNO_API_BASE}/api/dramabox/detail?book_id=${book_id}`).catch(() => null),
-        client.get(`${NUNO_API_BASE}/api/dramabox/allepisode?book_id=${book_id}`).catch(() => null)
+        sansekaiClient.get(`/dramabox/details?bookId=${book_id}`).catch(() => null),
+        SANSEKAI_API_KEY
+          ? sansekaiClient.get(`/dramabox/get-allepisode?bookId=${book_id}`).catch(() => null)
+          : Promise.resolve(null)
       ]);
 
       const detailData = detailRes?.data?.data || detailRes?.data || {};
-      const rawEps = epsRes?.data?.episodes || epsRes?.data?.data || epsRes?.data || [];
+      const rawEps = epsRes?.data?.episodes || epsRes?.data?.data || (Array.isArray(epsRes?.data) ? epsRes.data : []);
+      if (Array.isArray(rawEps) && rawEps.length > 0) {
+        setCached(`sansekai:db_allep:${book_id}`, rawEps, 10 * 60 * 1000);
+      }
 
-      const episodes = Array.isArray(rawEps) ? rawEps.map((ep, idx) => ({
-        number: ep.episodeNo || ep.episode_num || ep.episodeNum || (idx + 1),
-        chapter_id: String(ep.chapterId || ep.chapter_id || `${idx + 1}`),
-        title: `Episode ${ep.episodeNo || ep.episode_num || (idx + 1)}`
-      })) : [];
+      let episodes = Array.isArray(rawEps) && rawEps.length > 0
+        ? rawEps.map((ep, idx) => ({
+            number: ep.chapterIndex !== undefined ? ep.chapterIndex + 1 : (ep.episodeNo || ep.episode_num || ep.episodeNum || (idx + 1)),
+            chapter_id: String(ep.chapterId || ep.chapter_id || `${idx + 1}`),
+            title: ep.chapterName || `Episode ${ep.episodeNo || ep.episode_num || (idx + 1)}`
+          }))
+        : [];
+
+      if (episodes.length === 0) {
+        const total = parseInt(detailData.chapterCount || detailData.total_episodes || '30') || 30;
+        for (let i = 1; i <= total; i++) {
+          episodes.push({ number: i, chapter_id: String(i), title: `Episode ${i}` });
+        }
+      }
 
       const payload = {
         status: true,
@@ -783,8 +827,8 @@ app.get('/api/episodes', async (req, res) => {
           book_id,
           provider,
           title: detailData.bookName || detailData.title || 'DramaBox Series',
-          cover: detailData.cover || detailData.coverW || detailData.coverWap,
-          sinopsis: detailData.description || detailData.introduction || 'Tidak ada sinopsis.',
+          cover: detailData.coverWap || detailData.cover || detailData.coverW || '',
+          sinopsis: detailData.introduction || detailData.description || 'Tidak ada sinopsis.',
           info: `DramaBox • ${episodes.length} Episodes`,
           episodes
         }
@@ -812,7 +856,7 @@ app.get('/api/episodes', async (req, res) => {
           book_id,
           provider: 'pinedrama',
           title: col.title || col.name || 'PineDrama Series',
-          cover: col.cover || col.cover_url,
+          cover: col.cover || col.cover_url || (Array.isArray(col.cover_urls) ? col.cover_urls[0] : ''),
           sinopsis: col.description || col.intro || 'Tidak ada sinopsis.',
           info: `PineDrama • ${totalEps} Episodes`,
           episodes
@@ -854,10 +898,16 @@ app.get('/api/episodes', async (req, res) => {
     if (provider === 'goodshort' && book_id) {
       const [detailRes, epsRes] = await Promise.all([
         sansekaiClient.get(`/goodshort/detail?bookId=${book_id}`).catch(() => null),
-        sansekaiClient.get(`/goodshort/allepisode?bookId=${book_id}`).catch(() => null)
+        SANSEKAI_API_KEY
+          ? sansekaiClient.get(`/goodshort/get-allepisode?bookId=${book_id}`).catch(() => null)
+          : Promise.resolve(null)
       ]);
       const d = detailRes?.data?.data || detailRes?.data || {};
-      const rawEps = epsRes?.data?.data || epsRes?.data?.episodes || [];
+      const rawEps = epsRes?.data?.data || epsRes?.data?.episodes || (Array.isArray(epsRes?.data) ? epsRes.data : []);
+      if (Array.isArray(rawEps) && rawEps.length > 0) {
+        setCached(`sansekai:gs_allep:${book_id}`, rawEps, 10 * 60 * 1000);
+      }
+
       let episodes = [];
       if (Array.isArray(rawEps) && rawEps.length > 0) {
         episodes = rawEps.map((ep, idx) => ({
@@ -879,7 +929,7 @@ app.get('/api/episodes', async (req, res) => {
           book_id,
           provider: 'goodshort',
           title: d.bookName || d.title || 'GoodShort Series',
-          cover: d.cover || d.coverW,
+          cover: d.cover || d.coverW || '',
           sinopsis: d.introduction || d.description || 'Tidak ada sinopsis.',
           info: `GoodShort • ${episodes.length} Episodes`,
           episodes
@@ -889,254 +939,201 @@ app.get('/api/episodes', async (req, res) => {
       return res.json(payload);
     }
 
-    if (provider === 'microdrama' && book_id) {
-      const detailRes = await client.get(`${NUNO_API_BASE}/api/microdrama/detail?book_id=${book_id}`).catch(() => null);
-      const detailData = detailRes?.data?.data || detailRes?.data || {};
-      const rawEps = detailData.episodes || [];
-
-      const episodes = Array.isArray(rawEps) ? rawEps.map((ep, idx) => ({
-        number: ep.chapterIndex || (idx + 1),
-        chapter_id: String(ep.chapterId || ep.chapterIndex || `${idx + 1}`),
-        title: ep.chapterName || `Episode ${idx + 1}`,
-        playUrl: ep.playUrl || ep.url
-      })) : [];
-
-      return res.json({
-        status: true,
-        data: {
-          book_id,
-          provider: 'microdrama',
-          title: detailData.bookName || detailData.title || 'MicroDrama Series',
-          cover: detailData.cover,
-          sinopsis: detailData.introduction || detailData.description || 'Tidak ada sinopsis.',
-          info: `MicroDrama • ${episodes.length} Episodes`,
-          episodes
-        }
-      });
-    }
-
-    if (provider === 'sodareels' && book_id) {
-      const detailRes = await client.get(`${NUNO_API_BASE}/api/sodareels/detail?book_id=${book_id}`).catch(() => null);
-      const detailData = detailRes?.data?.data || detailRes?.data || {};
-      const rawEps = detailData.episodes || [];
-
-      const episodes = Array.isArray(rawEps) ? rawEps.map((ep, idx) => ({
-        number: ep.chapterIndex || (idx + 1),
-        chapter_id: String(ep.chapterId || ep.chapterIndex || `${idx + 1}`),
-        title: ep.chapterName || `Episode ${idx + 1}`,
-        playUrl: ep.playUrl || ep.url
-      })) : [];
-
-      return res.json({
-        status: true,
-        data: {
-          book_id,
-          provider: 'sodareels',
-          title: detailData.bookName || detailData.title || 'SodaReels Series',
-          cover: detailData.cover,
-          sinopsis: detailData.introduction || detailData.description || 'Tidak ada sinopsis.',
-          info: `SodaReels • ${episodes.length} Episodes`,
-          episodes
-        }
-      });
-    }
-
     if ((provider === 'reelshortv2' || provider === 'reelshort') && book_id) {
-      const [detailRes, epsRes] = await Promise.all([
-        client.get(`${NUNO_API_BASE}/api/reelshortv2/detail?book_id=${book_id}`).catch(() => null),
-        client.get(`${NUNO_API_BASE}/api/reelshortv2/allepisode?book_id=${book_id}`).catch(() => null)
-      ]);
+      const detailRes = await sansekaiClient.get(`/reelshort/details?bookId=${book_id}`).catch(() => null);
+      const detailData = detailRes?.data?.data || detailRes?.data || {};
+      const rawChapters = detailData.chapters || detailData.chapter_list || [];
 
-      const detailData = detailRes?.data || {};
-      const rawChapters = epsRes?.data?.chapters || detailData.chapters || [];
+      let episodes = [];
+      if (Array.isArray(rawChapters) && rawChapters.length > 0) {
+        episodes = rawChapters.map((ch, idx) => ({
+          number: idx + 1,
+          chapter_id: String(ch.chapter_id || ch.id || (idx + 1)),
+          title: ch.chapter_name || `Episode ${idx + 1}`
+        }));
+      } else {
+        const total = parseInt(detailData.chapter_count || detailData.total_episodes || '30') || 30;
+        for (let i = 1; i <= total; i++) {
+          episodes.push({ number: i, chapter_id: String(i), title: `Episode ${i}` });
+        }
+      }
 
-      const episodes = Array.isArray(rawChapters) ? rawChapters.map((ch, idx) => ({
-        number: idx + 1,
-        chapter_id: String(ch.chapter_id || ch.id),
-        title: ch.chapter_name || `Episode ${idx + 1}`
-      })) : [];
-
-      return res.json({
+      const payload = {
         status: true,
         data: {
           book_id,
           provider: 'reelshortv2',
-          title: detailData.book_title || 'ReelShort Series',
-          cover: detailData.book_pic || detailData.cover,
-          sinopsis: detailData.special_desc || 'Tidak ada sinopsis.',
+          title: detailData.book_title || detailData.title || 'ReelShort Series',
+          cover: detailData.book_pic || detailData.cover || '',
+          sinopsis: detailData.special_desc || detailData.description || 'Tidak ada sinopsis.',
           info: `ReelShort • ${episodes.length} Episodes`,
           episodes
         }
-      });
+      };
+      setCached(cacheKey, payload, 5 * 60 * 1000);
+      return res.json(payload);
     }
 
     if (provider === 'netshort' && book_id) {
-      const [detailRes, epsRes] = await Promise.all([
-        client.get(`${NUNO_API_BASE}/api/netshort/detail?book_id=${book_id}`).catch(() => null),
-        client.get(`${NUNO_API_BASE}/api/netshort/allepisode?book_id=${book_id}`).catch(() => null)
-      ]);
+      const detailRes = await sansekaiClient.get(`/netshort/detail?shortPlayId=${book_id}`).catch(() => null);
+      const detailData = detailRes?.data?.data || detailRes?.data || {};
+      const rawEps = detailData.shortPlayEpisodeInfos || detailData.episodes || detailData.episodeList || [];
 
-      const detailData = detailRes?.data || {};
-      const rawEps = epsRes?.data?.shortVideoList || epsRes?.data?.data || epsRes?.data || [];
+      let episodes = [];
+      if (Array.isArray(rawEps) && rawEps.length > 0) {
+        episodes = rawEps.map((ep, idx) => ({
+          number: ep.episodeNo || ep.episode || (idx + 1),
+          chapter_id: String(ep.episodeId || ep.shortVideoId || ep.id || (idx + 1)),
+          title: `Episode ${ep.episodeNo || ep.episode || (idx + 1)}`
+        }));
+      } else {
+        const total = parseInt(detailData.totalEpisode || detailData.total_episodes || '30') || 30;
+        for (let i = 1; i <= total; i++) {
+          episodes.push({ number: i, chapter_id: String(i), title: `Episode ${i}` });
+        }
+      }
 
-      const episodes = Array.isArray(rawEps) ? rawEps.map((ep, idx) => ({
-        number: ep.episode || (idx + 1),
-        chapter_id: String(ep.shortVideoId || ep.id || `${idx + 1}`),
-        title: `Episode ${ep.episode || (idx + 1)}`
-      })) : [];
-
-      return res.json({
+      const payload = {
         status: true,
         data: {
           book_id,
           provider: 'netshort',
-          title: detailData.bookName || detailData.title || 'NetShort Series',
-          cover: detailData.cover,
-          sinopsis: detailData.introduction || 'Tidak ada sinopsis.',
+          title: detailData.shortPlayName || detailData.bookName || detailData.title || 'NetShort Series',
+          cover: detailData.shortPlayCover || detailData.cover || '',
+          sinopsis: detailData.shotIntroduce || detailData.introduction || detailData.description || 'Tidak ada sinopsis.',
           info: `NetShort • ${episodes.length} Episodes`,
           episodes
         }
-      });
-    }
-
-    if (provider === 'nunodrama' && book_id) {
-      const detailRes = await client.get(`${NUNO_API_BASE}/api/nunodrama/detail?book_id=${book_id}`).catch(() => null);
-      const detailData = detailRes?.data?.data || detailRes?.data || {};
-      const rawEps = detailData.episodes || detailData.episode_list || [];
-
-      const episodes = Array.isArray(rawEps) ? rawEps.map((ep, idx) => ({
-        number: ep.chapterIndex || ep.seqId || (idx + 1),
-        chapter_id: String(ep.chapterId || ep.id || `${idx + 1}`),
-        title: ep.chapterName || `Episode ${idx + 1}`
-      })) : [];
-
-      return res.json({
-        status: true,
-        data: {
-          book_id,
-          provider: 'nunodrama',
-          title: detailData.title || detailData.bookName || 'NunoDrama Series',
-          cover: detailData.cover,
-          sinopsis: detailData.description || detailData.introduction || 'Tidak ada sinopsis.',
-          info: `NunoDrama • ${episodes.length} Episodes`,
-          episodes
-        }
-      });
-    }
-
-    if (provider === 'wetv' && book_id) {
-      const [detailRes, epsRes] = await Promise.all([
-        client.get(`${NUNO_API_BASE}/api/wetv/detail?book_id=${book_id}`).catch(() => null),
-        client.get(`${NUNO_API_BASE}/api/wetv/episodes?book_id=${book_id}`).catch(() => null)
-      ]);
-
-      const detailData = detailRes?.data || {};
-      const rawEps = epsRes?.data?.data || epsRes?.data || [];
-
-      const episodes = Array.isArray(rawEps) ? rawEps.map((ep, idx) => ({
-        number: idx + 1,
-        chapter_id: String(ep.vid || ep.chapter_id || `${idx + 1}`),
-        title: ep.title || `Episode ${idx + 1}`
-      })) : [];
-
-      return res.json({
-        status: true,
-        data: {
-          book_id,
-          provider: 'wetv',
-          title: detailData.title || detailData.bookName || 'WeTV Drama',
-          cover: detailData.cover_h || detailData.cover,
-          sinopsis: detailData.introduction || detailData.subtitle || 'Tidak ada sinopsis.',
-          info: `WeTV • ${episodes.length} Episodes`,
-          episodes
-        }
-      });
+      };
+      setCached(cacheKey, payload, 5 * 60 * 1000);
+      return res.json(payload);
     }
 
     if ((provider === 'shortmax_v2' || provider === 'shortmax') && book_id) {
-      const [detailRes, epsRes] = await Promise.all([
-        client.get(`${NUNO_API_BASE}/api/shortmax_v2/detail?drama_id=${book_id}`).catch(() => null),
-        client.get(`${NUNO_API_BASE}/api/shortmax_v2/allepisode?drama_id=${book_id}`).catch(() => null)
-      ]);
-
+      const detailRes = await sansekaiClient.get(`/shortmax/detail?shortPlayId=${book_id}`).catch(() => null);
       const detailData = detailRes?.data?.data || detailRes?.data || {};
-      const rawEps = epsRes?.data?.data || epsRes?.data || [];
+      const rawEps = detailData.episodes || detailData.episode_list || [];
 
-      const episodes = Array.isArray(rawEps) ? rawEps.map((ep, idx) => ({
-        number: idx + 1,
-        chapter_id: `${idx + 1}`,
-        title: `Episode ${idx + 1}`
-      })) : [];
+      let episodes = [];
+      if (Array.isArray(rawEps) && rawEps.length > 0) {
+        episodes = rawEps.map((ep, idx) => ({
+          number: ep.episodeNumber || ep.number || (idx + 1),
+          chapter_id: String(ep.id || ep.episodeNumber || (idx + 1)),
+          title: ep.title || `Episode ${idx + 1}`
+        }));
+      } else {
+        const total = parseInt(detailData.totalEpisodes || detailData.total_episodes || '30') || 30;
+        for (let i = 1; i <= total; i++) {
+          episodes.push({ number: i, chapter_id: String(i), title: `Episode ${i}` });
+        }
+      }
 
-      return res.json({
+      const payload = {
         status: true,
         data: {
           book_id,
           provider: 'shortmax_v2',
-          title: detailData.title || 'ShortMax Series',
-          cover: detailData.cover,
-          sinopsis: detailData.summary || 'Tidak ada sinopsis.',
+          title: detailData.title || detailData.name || 'ShortMax Series',
+          cover: detailData.cover || detailData.coverUrl || '',
+          sinopsis: detailData.summary || detailData.description || 'Tidak ada sinopsis.',
           info: `ShortMax • ${episodes.length} Episodes`,
           episodes
         }
-      });
+      };
+      setCached(cacheKey, payload, 5 * 60 * 1000);
+      return res.json(payload);
     }
 
     if (provider === 'freereels' && book_id) {
-      const [detailRes, epsRes] = await Promise.all([
-        client.get(`${NUNO_API_BASE}/api/freereels/detail?book_id=${book_id}`).catch(() => null),
-        client.get(`${NUNO_API_BASE}/api/freereels/allepisode?book_id=${book_id}`).catch(() => null)
-      ]);
-
-      const detailData = detailRes?.data || {};
-      const rawEps = epsRes?.data?.episodes || epsRes?.data?.data || [];
-
-      const episodes = Array.isArray(rawEps) ? rawEps.map((ep, idx) => ({
-        number: idx + 1,
-        chapter_id: String(ep.episodeId || ep.id || `${idx + 1}`),
-        title: ep.title || `Episode ${idx + 1}`
-      })) : [];
-
-      return res.json({
-        status: true,
-        data: {
-          book_id,
-          provider: 'freereels',
-          title: detailData.title || 'FreeReels Drama',
-          cover: detailData.cover,
-          sinopsis: detailData.description || 'Tidak ada sinopsis.',
-          info: `FreeReels • ${episodes.length} Episodes`,
-          episodes
-        }
-      });
-    }
-
-    if (provider === 'melolo' && book_id) {
-      let detailData = {};
-      let rawEps = [];
-
-      try {
-        const sanRes = await sansekaiClient.get(`/melolo/detail?book_id=${book_id}`);
-        detailData = sanRes?.data?.data || sanRes?.data || {};
-        rawEps = detailData.episodes || detailData.episode_list || [];
-      } catch (e) {
-        const [detailRes, epsRes] = await Promise.all([
-          client.get(`${NUNO_API_BASE}/api/melolo/detail?book_id=${book_id}`).catch(() => null),
-          client.get(`${NUNO_API_BASE}/api/melolo/allepisode?book_id=${book_id}`).catch(() => null)
-        ]);
-        detailData = detailRes?.data || {};
-        rawEps = epsRes?.data?.episode_list || epsRes?.data?.data || [];
+      const detailRes = await sansekaiClient.get(`/freereels/detailAndAllEpisode?id=${book_id}`).catch(() => null);
+      const detailData = detailRes?.data?.data || detailRes?.data || {};
+      const rawEps = detailData.episode_list || detailData.episodes || [];
+      if (Array.isArray(rawEps) && rawEps.length > 0) {
+        setCached(`sansekai:fr_allep:${book_id}`, rawEps, 10 * 60 * 1000);
       }
 
       let episodes = [];
       if (Array.isArray(rawEps) && rawEps.length > 0) {
         episodes = rawEps.map((ep, idx) => ({
-          number: ep.episode_number || ep.episode_num || (idx + 1),
-          chapter_id: String(ep.vid || ep.videoId || ep.episode_id || ep.episode_number || (idx + 1)),
-          title: ep.title || `Episode ${ep.episode_number || ep.episode_num || (idx + 1)}`
+          number: idx + 1,
+          chapter_id: String(ep.episodeId || ep.id || `${idx + 1}`),
+          title: ep.title || `Episode ${idx + 1}`
         }));
       } else {
-        const total = parseInt(detailData.total_episodes || detailData.episode_count || '30') || 30;
+        for (let i = 1; i <= 30; i++) {
+          episodes.push({ number: i, chapter_id: String(i), title: `Episode ${i}` });
+        }
+      }
+
+      const payload = {
+        status: true,
+        data: {
+          book_id,
+          provider: 'freereels',
+          title: detailData.title || detailData.name || 'FreeReels Drama',
+          cover: detailData.cover || '',
+          sinopsis: detailData.description || 'Tidak ada sinopsis.',
+          info: `FreeReels • ${episodes.length} Episodes`,
+          episodes
+        }
+      };
+      setCached(cacheKey, payload, 5 * 60 * 1000);
+      return res.json(payload);
+    }
+
+    if (provider === 'flickreels' && book_id) {
+      const detailRes = await sansekaiClient.get(`/flickreels/detail?playlet_id=${book_id}`).catch(() => null);
+      const detailData = detailRes?.data?.data || detailRes?.data || {};
+      const rawEps = detailData.list || detailData.episodes || [];
+
+      let episodes = [];
+      if (Array.isArray(rawEps) && rawEps.length > 0) {
+        episodes = rawEps.map((ep, idx) => ({
+          number: ep.chapter_num || (idx + 1),
+          chapter_id: String(ep.chapter_id || ep.id || (idx + 1)),
+          title: ep.chapter_title || `Episode ${idx + 1}`
+        }));
+      } else {
+        const total = parseInt(detailData.upload_num || detailData.total_episodes || '30') || 30;
+        for (let i = 1; i <= total; i++) {
+          episodes.push({ number: i, chapter_id: String(i), title: `Episode ${i}` });
+        }
+      }
+
+      const payload = {
+        status: true,
+        data: {
+          book_id,
+          provider: 'flickreels',
+          title: detailData.title || 'FlickReels Drama',
+          cover: detailData.cover || '',
+          sinopsis: detailData.introduce || detailData.description || 'Tidak ada sinopsis.',
+          info: `FlickReels • ${episodes.length} Episodes`,
+          episodes
+        }
+      };
+      setCached(cacheKey, payload, 5 * 60 * 1000);
+      return res.json(payload);
+    }
+
+    if (provider === 'melolo' && book_id) {
+      const sanRes = await sansekaiClient.get(`/melolo/detail?book_id=${book_id}`);
+      const dataObj = sanRes?.data?.data || sanRes?.data || {};
+      const bookInfo = dataObj.book_info || dataObj;
+      const rawEps = dataObj.video_list || dataObj.episodes || dataObj.episode_list || [];
+
+      let episodes = [];
+      if (Array.isArray(rawEps) && rawEps.length > 0) {
+        episodes = rawEps.map((ep, idx) => {
+          const epNum = ep.vid_index || ep.episode_number || ep.episode_num || (idx + 1);
+          return {
+            number: epNum,
+            chapter_id: String(ep.vid || ep.video_id || ep.videoId || ep.episode_id || epNum),
+            title: ep.title || `Episode ${epNum}`
+          };
+        });
+      } else {
+        const total = parseInt(bookInfo.episode_cnt || bookInfo.total_episodes || bookInfo.episode_count || '30') || 30;
         for (let i = 1; i <= total; i++) {
           episodes.push({ number: i, chapter_id: String(i), title: `Episode ${i}` });
         }
@@ -1147,40 +1144,15 @@ app.get('/api/episodes', async (req, res) => {
         data: {
           book_id,
           provider: 'melolo',
-          title: detailData.title || detailData.bookName || 'MeloLo Series',
-          cover: detailData.cover || detailData.cover_url,
-          sinopsis: detailData.description || detailData.synopsis || 'Tidak ada sinopsis.',
+          title: bookInfo.book_name || bookInfo.title || bookInfo.bookName || 'MeloLo Series',
+          cover: bookInfo.thumb_url || bookInfo.cover || bookInfo.cover_url || '',
+          sinopsis: bookInfo.abstract || bookInfo.description || bookInfo.synopsis || 'Tidak ada sinopsis.',
           info: `MeloLo • ${episodes.length} Episodes`,
           episodes
         }
       };
       setCached(cacheKey, payload, 5 * 60 * 1000);
       return res.json(payload);
-    }
-
-    if (provider === 'animex' && book_id) {
-      const detailRes = await client.get(`${NUNO_API_BASE}/api/animex/detail?book_id=${book_id}`).catch(() => null);
-      const detailData = detailRes?.data?.data || detailRes?.data || {};
-      const rawEps = detailData.episodes || [];
-
-      const episodes = Array.isArray(rawEps) ? rawEps.map((ep, idx) => ({
-        number: ep.chapterIndex || (idx + 1),
-        chapter_id: String(ep.chapterId || ep.id || `${idx + 1}`),
-        title: ep.chapterName || `Episode ${idx + 1}`
-      })) : [];
-
-      return res.json({
-        status: true,
-        data: {
-          book_id,
-          provider: 'animex',
-          title: detailData.bookName || detailData.title || 'AnimeX Series',
-          cover: detailData.cover,
-          sinopsis: detailData.introduction || 'Tidak ada sinopsis.',
-          info: `AnimeX • ${episodes.length} Episodes`,
-          episodes
-        }
-      });
     }
 
     // Default Fallback: NartoDrama Web Scraper
@@ -1347,30 +1319,52 @@ async function fetchFreshStreamFromEdge(watchUrl, force = false) {
 // 5. Unified Episode Stream Direct URL Endpoint
 // ==========================================
 app.get('/api/stream-url', async (req, res) => {
-  const provider = req.query.provider || 'nartodrama';
+  const provider = req.query.provider || 'melolo';
   const book_id = req.query.book_id;
   const chapter_id = req.query.chapter_id;
-  const episode_num = req.query.episode_num || 1;
+  const episode_num = parseInt(req.query.episode_num || '1') || 1;
   let watchUrl = req.query.url;
 
   try {
     if ((provider === 'dramabox' || provider === 'dramabox_dubindo') && book_id) {
-      const r = await client.get(`${NUNO_API_BASE}/api/dramabox/stream?book_id=${book_id}&episode_num=${episode_num}`);
-      const sData = r.data?.data || r.data || {};
-      const directUrl = sData.playUrl || sData.proxyUrl || sData.url;
+      let rawEps = getCached(`sansekai:db_allep:${book_id}`);
+      if (!rawEps) {
+        const r = await sansekaiClient.get(`/dramabox/get-allepisode?bookId=${book_id}`);
+        rawEps = r.data?.episodes || r.data?.data || (Array.isArray(r.data) ? r.data : []);
+        if (Array.isArray(rawEps) && rawEps.length > 0) {
+          setCached(`sansekai:db_allep:${book_id}`, rawEps, 10 * 60 * 1000);
+        }
+      }
+      const epObj = Array.isArray(rawEps)
+        ? (rawEps.find(e => String(e.chapterId || e.chapter_id) === String(chapter_id) || (e.chapterIndex !== undefined && e.chapterIndex + 1 === episode_num)) || rawEps[episode_num - 1])
+        : null;
+      let directUrl = epObj?.playUrl || epObj?.videoUrl || epObj?.url || null;
+      const resolutions = {};
+      if (epObj?.cdnList && Array.isArray(epObj.cdnList)) {
+        for (const cdn of epObj.cdnList) {
+          if (cdn.videoPathList && Array.isArray(cdn.videoPathList)) {
+            for (const vp of cdn.videoPathList) {
+              if (vp.videoPath) {
+                resolutions[`${vp.quality || 'HD'}p`] = vp.videoPath;
+                if (!directUrl || vp.isDefault) directUrl = vp.videoPath;
+              }
+            }
+          }
+        }
+      }
       if (directUrl) {
         return res.json({
           status: true,
           data: {
             streamUrl: directUrl,
-            resolutions: { 'Auto (HD)': directUrl }
+            resolutions: Object.keys(resolutions).length > 0 ? resolutions : { 'Auto (HD)': directUrl }
           }
         });
       }
     }
 
     if (provider === 'pinedrama' && book_id) {
-      const r = await sansekaiClient.get(`/pinedrama/episode?collection_id=${book_id}&episodeNumber=${episode_num}`).catch(() => null);
+      const r = await sansekaiClient.get(`/pinedrama/get-episode?collection_id=${book_id}&episodeNumber=${episode_num}`);
       const sData = r?.data?.data || r?.data || {};
       const directUrl = sData.video_url || sData.stream_url || sData.url || sData.playUrl || sData.streamUrl || (typeof sData === 'string' ? sData : null);
       if (directUrl) {
@@ -1385,7 +1379,7 @@ app.get('/api/stream-url', async (req, res) => {
     }
 
     if (provider === 'dramanova' && book_id) {
-      const r = await sansekaiClient.get(`/dramanova/getvideo?id=${book_id}&ep=${episode_num}`).catch(() => null);
+      const r = await sansekaiClient.get(`/dramanova/getvideo?id=${book_id}&ep=${episode_num}`);
       const sData = r?.data?.data || r?.data || {};
       const directUrl = sData.url || sData.video_url || sData.playUrl || sData.streamUrl || (typeof sData === 'string' ? sData : null);
       if (directUrl) {
@@ -1400,8 +1394,14 @@ app.get('/api/stream-url', async (req, res) => {
     }
 
     if (provider === 'goodshort' && book_id) {
-      const r = await sansekaiClient.get(`/goodshort/allepisode?bookId=${book_id}`).catch(() => null);
-      const eps = r?.data?.data || r?.data?.episodes || [];
+      let eps = getCached(`sansekai:gs_allep:${book_id}`);
+      if (!eps) {
+        const r = await sansekaiClient.get(`/goodshort/get-allepisode?bookId=${book_id}`);
+        eps = r?.data?.data || r?.data?.episodes || (Array.isArray(r?.data) ? r.data : []);
+        if (Array.isArray(eps) && eps.length > 0) {
+          setCached(`sansekai:gs_allep:${book_id}`, eps, 10 * 60 * 1000);
+        }
+      }
       const epObj = Array.isArray(eps) ? eps[episode_num - 1] : null;
       const rawUrl = epObj?.video_url || epObj?.url || epObj?.playUrl;
       if (rawUrl) {
@@ -1414,60 +1414,16 @@ app.get('/api/stream-url', async (req, res) => {
       }
     }
 
-    if (provider === 'microdrama' && book_id) {
-      const r = await client.get(`${NUNO_API_BASE}/api/microdrama/stream?book_id=${book_id}&episode=${episode_num}`);
+    if ((provider === 'reelshortv2' || provider === 'reelshort') && book_id) {
+      const r = await sansekaiClient.get(`/reelshort/get-episode?bookId=${book_id}&episodeNumber=${episode_num}`);
       const sData = r.data?.data || r.data || {};
-      const directUrl = sData.playUrl || sData.proxyUrl || sData.url;
-      let resolutions = {};
-      if (sData.qualities && Array.isArray(sData.qualities)) {
-        sData.qualities.forEach(q => {
-          if (q.url) resolutions[q.quality || `${q.height}p`] = q.url;
+      const directUrl = sData.video_url || sData.playUrl || sData.url || (Array.isArray(sData.videoList) ? sData.videoList[0]?.url : null);
+      const resolutions = {};
+      if (Array.isArray(sData.videoList)) {
+        sData.videoList.forEach(v => {
+          if (v.url) resolutions[v.encode || v.dpi || 'HD'] = v.url;
         });
       }
-      if (directUrl) {
-        return res.json({
-          status: true,
-          data: {
-            streamUrl: directUrl,
-            resolutions: Object.keys(resolutions).length > 0 ? resolutions : { '720p (HD)': directUrl }
-          }
-        });
-      }
-    }
-
-    if (provider === 'sodareels' && book_id) {
-      const r = await client.get(`${NUNO_API_BASE}/api/sodareels/stream?book_id=${book_id}&episode=${episode_num}`);
-      const sData = r.data?.data || r.data || {};
-      const directUrl = sData.playUrl || sData.proxyUrl || sData.url;
-      let resolutions = {};
-      if (sData.qualities && Array.isArray(sData.qualities)) {
-        sData.qualities.forEach(q => {
-          if (q.url) resolutions[q.quality || `${q.height}p`] = q.url;
-        });
-      }
-      if (directUrl) {
-        return res.json({
-          status: true,
-          data: {
-            streamUrl: directUrl,
-            resolutions: Object.keys(resolutions).length > 0 ? resolutions : { '720p (HD)': directUrl }
-          }
-        });
-      }
-    }
-
-    if ((provider === 'reelshortv2' || provider === 'reelshort') && book_id && chapter_id) {
-      const r = await client.get(`${NUNO_API_BASE}/api/reelshortv2/stream?book_id=${book_id}&chapter_id=${chapter_id}`);
-      const sData = r.data || {};
-      const directUrl = sData.video_url || sData.playUrl;
-
-      let resolutions = {};
-      if (sData.streams && Array.isArray(sData.streams)) {
-        sData.streams.forEach(s => {
-          if (s.url) resolutions[`${s.dpi || 'HD'}p`] = s.url;
-        });
-      }
-
       if (directUrl) {
         return res.json({
           status: true,
@@ -1480,39 +1436,9 @@ app.get('/api/stream-url', async (req, res) => {
     }
 
     if (provider === 'netshort' && book_id) {
-      const r = await client.get(`${NUNO_API_BASE}/api/netshort/stream?book_id=${book_id}&episode=${episode_num}`);
-      const sData = r.data || {};
-      const directUrl = sData.playUrl || sData.url || sData.proxyUrl;
-      if (directUrl) {
-        return res.json({
-          status: true,
-          data: {
-            streamUrl: directUrl,
-            resolutions: { 'Auto': directUrl }
-          }
-        });
-      }
-    }
-
-    if (provider === 'nunodrama' && book_id && chapter_id) {
-      const r = await client.get(`${NUNO_API_BASE}/api/nunodrama/stream?book_id=${book_id}&chapter_id=${chapter_id}`);
+      const r = await sansekaiClient.get(`/netshort/get-episodes?shortPlayId=${book_id}&episodeNumber=${episode_num}`);
       const sData = r.data?.data || r.data || {};
-      const directUrl = sData.url || sData.playUrl;
-      if (directUrl) {
-        return res.json({
-          status: true,
-          data: {
-            streamUrl: directUrl,
-            resolutions: { 'Auto': directUrl }
-          }
-        });
-      }
-    }
-
-    if (provider === 'wetv' && book_id && chapter_id) {
-      const r = await client.get(`${NUNO_API_BASE}/api/wetv/stream?book_id=${book_id}&chapter_id=${chapter_id}`);
-      const sData = r.data || {};
-      const directUrl = sData.playUrl || sData.url;
+      const directUrl = sData.playVoucher || sData.playUrl || sData.url || sData.videoUrl;
       if (directUrl) {
         return res.json({
           status: true,
@@ -1525,9 +1451,9 @@ app.get('/api/stream-url', async (req, res) => {
     }
 
     if ((provider === 'shortmax_v2' || provider === 'shortmax') && book_id) {
-      const r = await client.get(`${NUNO_API_BASE}/api/shortmax_v2/stream?drama_id=${book_id}&episode_index=${episode_num}`);
+      const r = await sansekaiClient.get(`/shortmax/get-episodes?shortPlayId=${book_id}&episodeNumber=${episode_num}`);
       const sData = r.data?.data || r.data || {};
-      const directUrl = sData.videoUrl || sData.playUrl || sData.url;
+      const directUrl = sData.videoUrl || sData.playUrl || sData.url || sData.hlsUrl;
       if (directUrl) {
         return res.json({
           status: true,
@@ -1539,10 +1465,33 @@ app.get('/api/stream-url', async (req, res) => {
       }
     }
 
-    if (provider === 'freereels' && book_id && chapter_id) {
-      const r = await client.get(`${NUNO_API_BASE}/api/freereels/stream?book_id=${book_id}&episode_id=${chapter_id}`);
-      const sData = r.data || {};
-      const directUrl = sData.playUrl || sData.video_url || sData.url;
+    if (provider === 'freereels' && book_id) {
+      let rawEps = getCached(`sansekai:fr_allep:${book_id}`);
+      if (!rawEps) {
+        const r = await sansekaiClient.get(`/freereels/detailAndAllEpisode?id=${book_id}`);
+        const d = r.data?.data || r.data || {};
+        rawEps = d.episode_list || d.episodes || [];
+        if (Array.isArray(rawEps) && rawEps.length > 0) {
+          setCached(`sansekai:fr_allep:${book_id}`, rawEps, 10 * 60 * 1000);
+        }
+      }
+      const epObj = Array.isArray(rawEps) ? rawEps[episode_num - 1] : null;
+      const directUrl = epObj?.external_audio_h264_m3u8 || epObj?.video_url || epObj?.playUrl || epObj?.url;
+      if (directUrl) {
+        return res.json({
+          status: true,
+          data: {
+            streamUrl: directUrl,
+            resolutions: { 'Auto': directUrl }
+          }
+        });
+      }
+    }
+
+    if (provider === 'flickreels' && book_id) {
+      const r = await sansekaiClient.get(`/flickreels/get-episodes?playlet_id=${book_id}&episodeNumber=${episode_num}`);
+      const sData = r.data?.data || r.data || {};
+      const directUrl = sData.hls_url || sData.video_url || sData.playUrl || sData.url;
       if (directUrl) {
         return res.json({
           status: true,
@@ -1555,49 +1504,23 @@ app.get('/api/stream-url', async (req, res) => {
     }
 
     if (provider === 'melolo' && (book_id || chapter_id)) {
-      let directUrl = null;
-      let resolutions = {};
-
-      if (chapter_id && String(chapter_id).length > 5) {
-        try {
-          const sanRes = await sansekaiClient.get(`/melolo/episode?videoId=${chapter_id}`);
-          const sData = sanRes?.data || {};
-          directUrl = sData.streamUrl || sData.url;
-          if (sData.qualities && Array.isArray(sData.qualities)) {
-            sData.qualities.forEach(q => {
-              if (q.streamUrl || q.url) resolutions[q.definition || `${q.resolution}`] = q.streamUrl || q.url;
-            });
-          }
-        } catch (e) {}
+      const vid = chapter_id || book_id;
+      const sanRes = await sansekaiClient.get(`/melolo/get-episode?videoId=${vid}`);
+      const sData = sanRes?.data?.data || sanRes?.data || {};
+      const directUrl = sData.main_url || sData.streamUrl || sData.url || sData.video_url || sData.backup_url;
+      const resolutions = {};
+      if (sData.qualities && Array.isArray(sData.qualities)) {
+        sData.qualities.forEach(q => {
+          const qUrl = q.main_url || q.streamUrl || q.url;
+          if (qUrl) resolutions[q.definition || q.quality || `${q.resolution || 'HD'}`] = qUrl;
+        });
       }
-
-      if (!directUrl) {
-        const r = await client.get(`${NUNO_API_BASE}/api/melolo/stream?bookId=${book_id}&ep=${episode_num}`).catch(() => null);
-        const sData = r?.data || {};
-        directUrl = sData.playUrl || sData.url;
-      }
-
       if (directUrl) {
         return res.json({
           status: true,
           data: {
             streamUrl: directUrl,
             resolutions: Object.keys(resolutions).length > 0 ? resolutions : { '720p (HD)': directUrl }
-          }
-        });
-      }
-    }
-
-    if (provider === 'animex' && chapter_id) {
-      const r = await client.get(`${NUNO_API_BASE}/api/animex/episode?chapter_id=${chapter_id}`);
-      const sData = r.data?.data || r.data || {};
-      const directUrl = sData.video_url || sData.playUrl || sData.url;
-      if (directUrl) {
-        return res.json({
-          status: true,
-          data: {
-            streamUrl: directUrl,
-            resolutions: { 'Auto': directUrl }
           }
         });
       }
@@ -1709,6 +1632,7 @@ app.get('/api/stream-url', async (req, res) => {
       }
     });
   } catch (err) {
+    if (handleSansekaiStreamError(err, res)) return;
     res.status(500).json({ status: false, error: err.message });
   }
 });

@@ -21,6 +21,7 @@ export default function VideoPlayerModal({ drama, onClose, isBookmarked, onToggl
   const [currentStreamUrl, setCurrentStreamUrl] = useState('');
   const [loadingStream, setLoadingStream] = useState(false);
   const [streamError, setStreamError] = useState(false);
+  const [streamErrorMessage, setStreamErrorMessage] = useState('');
   const [resolutions, setResolutions] = useState({});
 
   // Auto-Refresh & Retry State for Self-Healing Playback
@@ -58,7 +59,7 @@ export default function VideoPlayerModal({ drama, onClose, isBookmarked, onToggl
   const detailDataRef = useRef(detailData);
   detailDataRef.current = detailData;
 
-  const provider = drama.provider || 'dramabox';
+  const provider = drama.provider || 'melolo';
   const bookId = drama.book_id || drama.id;
 
   // Cleanup auto-retry timer on unmount
@@ -185,6 +186,7 @@ export default function VideoPlayerModal({ drama, onClose, isBookmarked, onToggl
     setIsPlaying(false);
     setLoadingStream(true);
     setStreamError(false);
+    setStreamErrorMessage('');
     setCurrentStreamUrl('');
 
     const reqId = ++activeEpisodeReqRef.current;
@@ -217,7 +219,15 @@ export default function VideoPlayerModal({ drama, onClose, isBookmarked, onToggl
     } catch (err) {
       if (reqId === activeEpisodeReqRef.current) {
         console.error('Error fetching stream URL:', err.message);
-        triggerAutoRetry(err.message || 'Gagal memuat URL stream');
+        if (err.response?.status === 401 || err.response?.data?.requiresApiKey || err.response?.status === 429) {
+          setRetryState({ active: false, count: 0, max: 5, message: '' });
+          setStreamError(true);
+          setStreamErrorMessage(err.response?.data?.error || 'Gagal memuat stream.');
+          setIsBuffering(false);
+          setIsPlaying(false);
+        } else {
+          triggerAutoRetry(err.message || 'Gagal memuat URL stream');
+        }
       }
     } finally {
       if (reqId === activeEpisodeReqRef.current) {
@@ -283,12 +293,12 @@ export default function VideoPlayerModal({ drama, onClose, isBookmarked, onToggl
     if (!currentStreamUrl || !videoRef.current) return;
 
     const video = videoRef.current;
-    const currentEpUrl = detailData?.episodes?.[currentEpIndex]?.url || drama.url || 'https://narto-drama.com/';
+    const currentEpUrl = detailData?.episodes?.[currentEpIndex]?.url || drama.url || '';
     
     // Check if currentStreamUrl is already a local proxy URL or direct external URL
     const proxyUrl = currentStreamUrl.startsWith('/api/') || currentStreamUrl.includes('redmi.nunodrama.my.id/api/')
       ? currentStreamUrl 
-      : `/api/proxy-stream?url=${encodeURIComponent(currentStreamUrl)}&referer=${encodeURIComponent(currentEpUrl)}`;
+      : `/api/proxy-stream?url=${encodeURIComponent(currentStreamUrl)}${currentEpUrl ? `&referer=${encodeURIComponent(currentEpUrl)}` : ''}`;
 
     if (hlsRef.current) {
       try {
@@ -960,7 +970,7 @@ export default function VideoPlayerModal({ drama, onClose, isBookmarked, onToggl
                   <div className="max-w-md">
                     <h4 className="text-sm sm:text-base font-bold text-white">Stream Video Belum Dapat Diputar</h4>
                     <p className="text-xs text-gray-400 mt-1 leading-relaxed">
-                      Telah mencoba penyegaran otomatis {retryState.max}x. Server sumber CDN mungkin sedang sibuk atau tautan episode sedang diperbarui oleh penyedia.
+                      {streamErrorMessage || `Telah mencoba penyegaran otomatis ${retryState.max}x. Server sumber CDN mungkin sedang sibuk atau tautan episode sedang diperbarui oleh penyedia.`}
                     </p>
                   </div>
                   <div className="flex flex-wrap items-center justify-center gap-2.5 mt-2">
